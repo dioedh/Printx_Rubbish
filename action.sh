@@ -46,7 +46,7 @@ start_listener() {
     PX_MODULE_PATH="$MODULE_PATH" PX_CONF_DIR="$CONF_DIR" \
         nohup sh "$MODULE_PATH/repo-key.sh" >/dev/null 2>&1 &
     sleep 2
-    if listener_running; then echo "音量键监听：已启动（音量上键开仓库，音量下键关开关）"; else echo "音量键监听：启动失败"; fi
+    if listener_running; then echo "音量键监听：已启动（面具界面内：音量上键双击开仓库，音量下键双击关开关）"; else echo "音量键监听：启动失败"; fi
 }
 
 show_status() {    echo "=== 缓存与空目录清理 ==="
@@ -71,7 +71,7 @@ show_status() {    echo "=== 缓存与空目录清理 ==="
     memfree=$(awk '/^MemAvailable:/ {print int($2 / 1024); exit}' /proc/meminfo 2>/dev/null)
     echo "内存回收：$([ "${PrintX_MemClean:-true}" = "true" ] && echo 开启 || echo 关闭)  当前可用 ${memfree:-?}MB（阈值 ${PrintX_MemGateMB:-1024}MB）"
     echo "日志/取证：$([ "${PrintX_LogClean:-true}" = "true" ] && echo "开启（保留 ${PrintX_LogKeepDays:-3} 天）" || echo 关闭)  系统垃圾：$([ "${PrintX_JunkClean:-true}" = "true" ] && echo "开启（保留 ${PrintX_JunkKeepDays:-7} 天）" || echo 关闭)"
-    echo "仓库跳转：$([ "$RepoKey" = "true" ] && echo 开启 || echo 关闭)  $RepoURL"
+    echo "仓库跳转：$([ "$RepoKey" = "true" ] && echo 开启 || echo 关闭)（面具界面内双击音量+ 打开）  $RepoURL"
 }
 
 case "$1" in

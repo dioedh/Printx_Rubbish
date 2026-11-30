@@ -114,6 +114,13 @@ trap on_signal INT TERM HUP
 say() { echo "$(date +"%Y-%m-%d %H:%M:%S") $1" >> "$LOG_file" 2>/dev/null; }
 lock_log() { echo "$(date +"%Y-%m-%d %H:%M:%S") $1" >> "$LOCK_LOG" 2>/dev/null; }
 
+# 仅 Magisk 前台才响应手势（对齐 ccb-volkey：避免日常调音量时误弹浏览器）
+# 测试/沙箱可设 PX_VOLKEY_FORCE=1 绕过前台判定
+magisk_fg() {
+    [ "${PX_VOLKEY_FORCE:-0}" = "1" ] && return 0
+    dumpsys window 2>/dev/null | grep -m1 'mCurrentFocus' | grep -q 'magisk'
+}
+
 # 单实例：用 mkdir 做原子锁（先检查后写 pid 的写法有竞态，并发启动会起出两份）
 acquire_lock() {
     tries=0
@@ -246,6 +253,7 @@ while :; do
                         URL=$RepoURL
                     fi
                     [ "$ENABLED" = "true" ] || continue
+                    magisk_fg || continue
                     input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
                     am start --user 0 -a android.intent.action.VIEW -d "$URL" >/dev/null 2>&1
                     say "音量上键连按两次：打开作者仓库"
@@ -267,6 +275,7 @@ while :; do
                         ENABLED=${PrintX_RepoKey:-true}
                     fi
                     [ "$ENABLED" = "true" ] || continue
+                    magisk_fg || continue
                     PX_MODULE_PATH="$MODULE_PATH" PX_CONF_DIR="$CONF_DIR" sh "$MODULE_PATH/action.sh" off >/dev/null 2>&1
                     say "音量下键连按两次：关闭仓库跳转"
                     sleep 5

@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>缓存与空目录清理</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; min-height: 100vh; padding: 18px 14px 28px;
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #0d1117; color: #e6edf3;
+  }
+  .card {
+    max-width: 460px; margin: 0 auto; padding: 18px 16px 16px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 14px;
+  }
+  h1 { margin: 0; font-size: 17px; letter-spacing: .3px; }
+  .ver { margin: 5px 0 14px; font-size: 12px; color: #8b949e; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .item { padding: 9px 11px; background: #0d1117; border: 1px solid #21262d; border-radius: 9px; }
+  .item span { display: block; font-size: 11px; color: #8b949e; margin-bottom: 3px; }
+  .item b { font-size: 15px; font-weight: 600; color: #e6edf3; font-variant-numeric: tabular-nums; }
+  .item b.ok { color: #3fb950; }
+  .item b.bad { color: #f85149; }
+  .sec { margin: 16px 0 8px; font-size: 12px; color: #8b949e; }
+  .last {
+    padding: 10px 11px; background: #0d1117; border: 1px solid #21262d; border-radius: 9px;
+    font-size: 12px; color: #c9d1d9; line-height: 1.6; white-space: pre-wrap; word-break: break-all;
+  }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+  button {
+    display: block; width: 100%; padding: 12px; font-size: 14px; font-weight: 600;
+    color: #fff; background: #21262d; border: 1px solid #30363d; border-radius: 10px;
+  }
+  button.primary { background: #238636; border-color: #2ea043; }
+  button.warn { background: #6e2c2c; border-color: #8b3a3a; }
+  button.full { grid-column: 1 / -1; }
+  button:active { filter: brightness(1.2); }
+  button:disabled { opacity: .55; }
+  .msg { margin-top: 12px; font-size: 12px; color: #f85149; line-height: 1.6; display: none; }
+  .msg.show { display: block; }
+  pre.out {
+    margin: 12px 0 0; padding: 10px 11px; max-height: 240px; overflow: auto;
+    background: #0d1117; border: 1px solid #21262d; border-radius: 9px;
+    font-size: 11px; color: #c9d1d9; white-space: pre-wrap; word-break: break-all;
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>缓存与空目录清理</h1>
+  <div class="ver" id="ver">读取中…</div>
+  <div class="ver" id="diag" style="color:#d29922;white-space:pre-wrap;word-break:break-all;"></div>
+
+  <div class="grid">
+    <div class="item"><span>定时清理 crond</span><b id="crond">—</b></div>
+    <div class="item"><span>存活看护</span><b id="watch">—</b></div>
+    <div class="item"><span>idmap 文件</span><b id="idmap">—</b></div>
+    <div class="item"><span>仓库跳转</span><b id="repo">—</b></div>
+    <div class="item"><span>回收站批次</span><b id="trashn">—</b></div>
+    <div class="item"><span>回收站大小</span><b id="trashmb">—</b></div>
+  </div>
+
+  <div class="sec">最近一次清理</div>
+  <div class="last" id="last">—</div>
+
+  <div class="sec">操作</div>
+  <div class="btns">
+    <button class="primary full" id="btnClean">立即清理</button>
+    <button id="btnDry">演练（不删除）</button>
+    <button id="btnMem">内存回收</button>
+    <button id="btnRepo">切换仓库跳转</button>
+    <button class="warn" id="btnPurge">清空回收站</button>
+    <button class="full" id="btnRefresh">刷新状态</button>
+  </div>
+
+  <div class="msg" id="msg"></div>
+  <pre class="out" id="out" style="display:none"></pre>
+</div>
+
+<script>
+const MOD = '/data/adb/modules/Printx_Rubbish';
+const SH = '/system/bin/sh';
+// KsuWebUI 的 exec 环境 PATH 可能为空，执行前显式补全并走绝对路径 sh
+const PRE = 'export PATH=/system/bin:/system/xbin:/system/sbin:/sbin:/data/adb/magisk:/data/adb/magisk/busybox:$PATH; ';
+
+function run(script, args) {
+  return ks(PRE + SH + ' ' + MOD + '/' + script + (args ? ' ' + args : ''));
+}
+
+function ks(cmd) {
+  return new Promise((resolve, reject) => {
+    const k = window.ksu;
+    if (!k || typeof k.exec !== 'function') {
+      reject(new Error('当前未在 KSU WebUI 中打开，无法执行命令'));
+      return;
+    }
+    try {
+      // 实测（Magisk + KsuWebUI，exec.length=0）：
+      // exec(cmd) 单参同步返回 stdout 字符串；其它签名要么 undefined 要么抛 Java 异常。
+      const r = k.exec(cmd);
+      if (typeof r === 'string') return resolve({ errno: 0, stdout: r, stderr: '' });
+      if (r && typeof r.then === 'function') return r.then(v => resolve(v || {}), reject);
+      if (r && typeof r === 'object') return resolve(r);
+      if (r === undefined) return reject(new Error('exec 未返回结果（当前容器不支持同步执行）'));
+      reject(new Error('exec 返回未知类型: ' + typeof r));
+    } catch (e) { reject(e); }
+  });
+}
+
+function kv(out) {
+  const o = {};
+  let s = String(out || '').replace(/\r/g, '').trim();
+  if (!s) return o;
+  if (s.indexOf('\n') < 0) {
+    // 单行格式（KsuWebUI 只返回最后一行）：字段用 | 分隔，LAST 放最后单独取
+    const idx = s.indexOf('LAST=');
+    const head = idx >= 0 ? s.slice(0, idx) : s;
+    head.split('|').forEach(seg => {
+      const i = seg.indexOf('=');
+      if (i > 0) o[seg.slice(0, i).trim()] = seg.slice(i + 1).trim();
+    });
+    if (idx >= 0) o.LAST = s.slice(idx + 5).trim();
+    return o;
+  }
+  // 多行格式（其他支持完整 stdout 的容器）
+  s.split('\n').forEach(line => {
+    const i = line.indexOf('=');
+    if (i > 0) o[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  });
+  return o;
+}
+
+function setB(id, text, state) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = state || '';
+}
+
+function showMsg(t) {
+  const m = document.getElementById('msg');
+  if (t) { m.textContent = t; m.classList.add('show'); }
+  else { m.textContent = ''; m.classList.remove('show'); }
+}
+
+function showOut(t) {
+  const o = document.getElementById('out');
+  if (t) { o.textContent = t; o.style.display = 'block'; }
+  else { o.textContent = ''; o.style.display = 'none'; }
+}
+
+let curRepo = '';
+
+function applyStatus(out) {
+  const o = kv(out);
+  if (!o.VER && !o.CROND) return false;
+  document.getElementById('ver').textContent = (o.VER || '?') + '  (code ' + (o.CODE || '?') + ')';
+  setB('crond', (o.CROND || '0') !== '0' ? '运行中' : '未运行', (o.CROND || '0') !== '0' ? 'ok' : 'bad');
+  setB('watch', (o.WATCH || '0') !== '0' ? '运行中' : '未运行', (o.WATCH || '0') !== '0' ? 'ok' : 'bad');
+  setB('idmap', (o.IDMAP || '0') + ' 个', parseInt(o.IDMAP || '0') >= 30 ? 'ok' : 'bad');
+  curRepo = o.REPO || '';
+  const repoOn = curRepo === 'true';
+  setB('repo', repoOn ? '开启' : '关闭', repoOn ? 'ok' : '');
+  document.getElementById('btnRepo').textContent = repoOn ? '关闭仓库跳转' : '开启仓库跳转';
+  setB('trashn', (o.TRASHN || '0') + ' 批', '');
+  setB('trashmb', (o.TRASHMB || '0') + ' MB', '');
+  document.getElementById('last').textContent = (o.LAST || '暂无记录').replace(/\|/g, '\n');
+  return true;
+}
+
+async function refresh() {
+  showMsg('');
+  try {
+    const r = await run('webroot/state.sh');
+    const out = String(r.stdout || '');
+    if (!applyStatus(out)) {
+      showMsg('状态脚本没有返回有效数据');
+      showOut('errno=' + r.errno + '\n--- stdout ---\n' + out + '\n--- stderr ---\n' + String(r.stderr || ''));
+    } else {
+      showOut('');
+    }
+  } catch (e) {
+    showMsg(String(e.message || e));
+  }
+}
+
+// 动作：一次 exec 完成「执行 + 状态 + 日志」，避免多次同步调用卡顿
+async function act(action, label, btn) {
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '执行中…';
+  showMsg('');
+  try {
+    const r = await run('webroot/act.sh', action);
+    const out = String(r.stdout || '');
+    const i = out.indexOf('@@LOG@@');
+    const status = i >= 0 ? out.slice(0, i) : out;
+    const log = i >= 0 ? out.slice(i + 7) : '';
+    applyStatus(status);
+    const logText = log.replace(/\|/g, '\n').trim();
+    showOut((label + '：已完成') + (logText ? '\n\n最近日志：\n' + logText : ''));
+  } catch (e) {
+    showMsg(String(e.message || e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+document.getElementById('btnClean').onclick = function(){
+  act('clean', '立即清理', this);
+};
+document.getElementById('btnDry').onclick = function(){
+  act('dry', '演练', this);
+};
+document.getElementById('btnMem').onclick = function(){
+  act('mem', '内存回收', this);
+};
+document.getElementById('btnPurge').onclick = function(){
+  if (!confirm('确定清空回收站？回收站里的文件将无法还原。')) return;
+  act('purge', '清空回收站', this);
+};
+document.getElementById('btnRepo').onclick = function(){
+  act(curRepo === 'true' ? 'repo-off' : 'repo-on', '切换仓库跳转', this);
+};
+document.getElementById('btnRefresh').onclick = refresh;
+
+// —— 通道自检 ——
+(function diag() {
+  const d = document.getElementById('diag');
+  if (!window.ksu || typeof window.ksu.exec !== 'function') {
+    d.style.color = '#f85149';
+    d.textContent = '未检测到 KSU WebUI 环境';
+    return;
+  }
+  d.style.color = '#3fb950';
+  d.textContent = 'KSU 通道正常';
+})();
+
+refresh();
+</script>
+</body>
+</html>

@@ -58,13 +58,22 @@ while [ "$_i" -lt 20 ]; do
     rm -rf "$SVC_LOCK" 2>/dev/null
     _i=$((_i + 1))
 done
-# 找可用的 crond：优先绝对路径（开机时 PATH 里可能没有 magisk/crond）
+# 找可用的 crond：只接受绝对路径且可执行的真二进制
+# 开机环境 PATH 里可能有裸名 crond（command -v 只返回 "crond"），它在 nohup 下不可执行，
+# 起不来 → 定时清理静默失效。裸名一律判无效，回退到 busybox。（v1.3.31）
 # 解析放在锁判断之前：抢不到锁的兜底分支也要用它
 CROND_BIN=""
 CROND_APPLET=""
-if command -v crond >/dev/null 2>&1; then
-    CROND_BIN="$(command -v crond)"
-else
+_cv="$(command -v crond 2>/dev/null)"
+case "$_cv" in
+    /*)
+        if [ -x "$_cv" ]; then
+            CROND_BIN="$_cv"
+            CROND_APPLET=""
+        fi
+        ;;
+esac
+if [ -z "$CROND_BIN" ]; then
     for bb in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
         if [ -x "$bb" ]; then
             CROND_BIN="$bb"
@@ -81,10 +90,20 @@ if [ -z "$CROND_BIN" ]; then
     fi
 fi
 
+# 写 crond 异常日志，同时做 64KB 轮转（原实现只追加，长期会无限增长）
+miss_log() {
+    _f="$MODULE_PATH/crond-miss.log"
+    if [ -f "$_f" ]; then
+        _sz=$(wc -c < "$_f" 2>/dev/null)
+        [ -n "$_sz" ] && [ "$_sz" -ge 65536 ] && mv -f "$_f" "$_f.1" 2>/dev/null
+    fi
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$_f" 2>/dev/null
+}
+
 # 起 crond（幂等：已有本模块 crond 就不动）
 start_crond() {
     if [ -z "$CROND_BIN" ]; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S') 未找到可用 crond，定时清理未启动" >> "$MODULE_PATH/crond-miss.log" 2>/dev/null
+        miss_log "未找到可用 crond，定时清理未启动"
         return 1
     fi
     ps -A -o args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | grep -q . && return 0
@@ -93,34 +112,41 @@ start_crond() {
     else
         nohup "$CROND_BIN" -c "$MODULE_PATH/cron.d" >/dev/null 2>&1 &
     fi
+    # 回验：起完最多等 3 秒确认进程真在，不在就记一条（v1.3.30）
+    # 之前只看 ps 不校验结果，crond 实际没起来也要等到下一个整点才发现
+    _cn=0
+    while [ "$_cn" -lt 3 ]; do
+        sleep 1
+        _cn=$((_cn + 1))
+        ps -A -o args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | grep -q . && return 0
+    done
+    miss_log "crond 启动后仍未出现（BIN=$CROND_BIN APPLET=$CROND_APPLET）"
+    return 1
 }
 
 # 起 crond 存活看护（幂等：pid 文件指向的看护还活着就不重复起）
 # crond 偶发退出后不会自恢复，定时清理会静默失效，每 60 秒确认一次。
 # 只在真机模式启动：沙箱测试传了 PX_MODULE_PATH，不起看护，避免污染用例计数。
+# v1.3.30：看护改由独立脚本 crond_watch.sh 承担，PID 由它自己 echo $$ 写入。
+# 原来在这里 `crond_watch &` + `echo $!`，冷启动时 $! 会写成本脚本自己的 PID，
+# 于是 `/proc/<自己>` 永远存在 → 判定看护已在跑 → 再也不启动，crond 缺失无人拉起。
 start_watch() {
     [ -n "$CROND_BIN" ] || return 0
     [ -z "${PX_MODULE_PATH:-}" ] || return 0
     _wp=$(cat "$RUN_DIR/crond_watch.pid" 2>/dev/null)
-    [ -n "$_wp" ] && [ -d "/proc/$_wp" ] && return 0
-    crond_watch() {
-        # 子 shell 会继承 EXIT trap，必须清掉，否则退出时可能误删 service.lock
-        trap - EXIT INT TERM HUP
-        while [ -d "$MODULE_PATH" ]; do
-            # 必须排除 grep 自身：cmdline 里含同样字符串，否则永远误判 crond 存活
-            if ! ps -A -o args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | grep -q . ; then
-                if [ -n "$CROND_APPLET" ]; then
-                    nohup "$CROND_BIN" "$CROND_APPLET" -c "$MODULE_PATH/cron.d" >/dev/null 2>&1 &
-                else
-                    nohup "$CROND_BIN" -c "$MODULE_PATH/cron.d" >/dev/null 2>&1 &
-                fi
-                echo "$(date '+%Y-%m-%d %H:%M:%S') crond 不在，已由看护重起" >> "$MODULE_PATH/crond-miss.log" 2>/dev/null
-            fi
-            sleep 60
-        done
-    }
-    crond_watch &
-    echo $! > "$RUN_DIR/crond_watch.pid" 2>/dev/null
+    if [ -n "$_wp" ] && [ -d "/proc/$_wp" ] && [ "$_wp" != "$$" ] && [ "$_wp" != "$PPID" ]; then
+        # 光有进程号不够：历史版本可能把无关进程的号写进来，必须确认 cmdline 是看护
+        if tr '\0' ' ' < "/proc/$_wp/cmdline" 2>/dev/null | grep -q "crond_watch"; then
+            return 0
+        fi
+    fi
+    rm -f "$RUN_DIR/crond_watch.pid" 2>/dev/null
+    if [ -f "$MODULE_PATH/crond_watch.sh" ]; then
+        MODULE_PATH="$MODULE_PATH" RUN_DIR="$RUN_DIR" \
+            nohup sh "$MODULE_PATH/crond_watch.sh" >/dev/null 2>&1 &
+    else
+        miss_log "缺少 crond_watch.sh，看护未启动"
+    fi
 }
 
 # 抢不到 service.lock 时不能整体退出：持锁者可能卡住或正在换版本，
@@ -133,9 +159,19 @@ if [ "$SVC_OWNER" != "1" ]; then
 fi
 
 mkdir -p "$MODULE_PATH/cron.d"
-if [ ! -s "$MODULE_PATH/cron.d/root" ]; then
-    echo "0 * * * * /system/bin/sh $MODULE_PATH/PrintX.sh" > "$MODULE_PATH/cron.d/root"
+# cron 表达式必须按真实模块根和配置生成：路径写死 /data/adb/modules 时，
+# KernelSU/APatch 上定时任务会静默失效（v1.3.23）
+PX_SCHED=hourly
+if [ -f "$CONF_file" ]; then
+    . "$CONF_file" 2>/dev/null
+    PX_SCHED=${PrintX_Schedule:-hourly}
 fi
+case "$PX_SCHED" in
+    6h) CRON_SPEC="0 */6 * * *" ;;
+    daily) CRON_SPEC="0 4 * * *" ;;
+    *) CRON_SPEC="0 * * * *" ;;
+esac
+echo "$CRON_SPEC /system/bin/sh $MODULE_PATH/PrintX.sh" > "$MODULE_PATH/cron.d/root"
 chmod 755 "$MODULE_PATH/PrintX.sh" "$MODULE_PATH/service.sh" 2>/dev/null
 
 # 停掉本模块旧的 crond（停完等一下再起，避免 ps 还看得到旧进程导致 start_crond 跳过）
@@ -146,6 +182,10 @@ sleep 1
 
 start_crond
 start_watch
+
+# idmap 守卫：/data/resource-cache 被清空会让 zygote SIGABRT、所有新应用起不来。
+# 后台跑，幂等，数量正常时只做一次计数就退出，不拖慢开机。
+([ -f "$MODULE_PATH/idmap_guard.sh" ] && sh "$MODULE_PATH/idmap_guard.sh" --quiet >/dev/null 2>&1 &)
 
 # 音量上键跳转作者仓库（可在配置里关闭）
 REPO_ENABLED=true

@@ -109,6 +109,36 @@ PrintX_RepoKey=true
 
 # 跳转地址
 PrintX_RepoURL=https://github.com/dioedh?tab=repositories
+
+# 执行周期：hourly（每小时）/ 6h（每 6 小时）/ daily（每天 4 点）
+PrintX_Schedule=hourly
+
+# 仅在充电时执行清理（省电）
+PrintX_OnlyCharging=false
+
+# 仅在息屏时执行清理（不打扰）
+PrintX_OnlyIdleScreen=false
+
+# OTA / 系统更新包残留（/data/ota_package、/data/updates、/data/system/ota）
+PrintX_OtaClean=true
+
+# 系统重建型缓存（package_cache、heapdump；resource-cache 严禁清；默认关闭，删 package_cache 的副作用未实测）
+PrintX_SysCacheClean=false
+
+# WebView / Chromium 缓存（只清 Cache 类子目录，不碰 Cookies 与 Local Storage）
+PrintX_WebViewClean=true
+
+# 通用应用外部缓存 /sdcard/Android/data/*/cache，按过期天数清理（默认关闭）
+PrintX_AppDataCacheClean=false
+PrintX_AppDataCacheDays=30
+
+# /data/local/tmp 超期文件（默认关闭）
+PrintX_TmpClean=false
+PrintX_TmpKeepDays=7
+
+# idmap 守卫（/data/resource-cache 被清会让全机应用无法启动，异常自动重建）
+PrintX_IdmapGuard=true
+PrintX_IdmapMin=30
 EOF
 fi
 [ -f "$CONF_file" ] && . "$CONF_file"
@@ -141,11 +171,33 @@ PrintX_LogKeepDays=${PrintX_LogKeepDays:-3}
 PrintX_JunkClean=${PrintX_JunkClean:-true}
 PrintX_JunkKeepDays=${PrintX_JunkKeepDays:-7}
 
+# 执行周期与条件
+PrintX_Schedule=${PrintX_Schedule:-hourly}
+PrintX_OnlyCharging=${PrintX_OnlyCharging:-false}
+PrintX_OnlyIdleScreen=${PrintX_OnlyIdleScreen:-false}
+
+# 额外缓存/残留清理（v1.3.24）
+PrintX_OtaClean=${PrintX_OtaClean:-true}
+PrintX_SysCacheClean=${PrintX_SysCacheClean:-false}
+PrintX_WebViewClean=${PrintX_WebViewClean:-true}
+PrintX_AppDataCacheClean=${PrintX_AppDataCacheClean:-false}
+PrintX_AppDataCacheDays=${PrintX_AppDataCacheDays:-30}
+PrintX_TmpClean=${PrintX_TmpClean:-false}
+PrintX_TmpKeepDays=${PrintX_TmpKeepDays:-7}
+
+# idmap 守卫：/data/resource-cache 被清空会让 zygote SIGABRT、所有新应用起不来
+PrintX_IdmapGuard=${PrintX_IdmapGuard:-true}
+PrintX_IdmapMin=${PrintX_IdmapMin:-30}
+
 MODE="all"
 [ "$1" = "dry" ] && PrintX_DryRun=true
 [ "$1" = "trim" ] && MODE="trim"
 [ "$1" = "mem" ] && MODE="mem"
 [ "$1" = "report" ] && MODE="report"
+[ "$1" = "check" ] && MODE="check"
+[ "$1" = "trash" ] && MODE="trash"
+[ "$1" = "restore" ] && MODE="restore"
+[ "$1" = "purge" ] && MODE="purge"
 
 if [ "$MODE" = "report" ]; then
     if [ -f "$SUM_file" ]; then cat "$SUM_file"; else echo "暂无摘要"; fi
@@ -233,10 +285,14 @@ pkg_of_path() {
 }
 
 # 是否属于"缓存"路径
+# 只认真正的缓存目录名（cache / Cache / cache2），
+# 不再用 *.cache / *cache 这种尾部通配——那会把 files/avatarcache 这类
+# 应用数据误判成缓存，在 PrintX_AllowAppData=false 时被放行删除。
 is_cache_path() {
     case "$1" in
-        */cache|*/cache/|*/cache/*|*/cache/*/*) return 0 ;;
-        *.cache|*cache|*/Cache|*/Cache/|*/cache2/*) return 0 ;;
+        */cache|*/cache/|*/cache/*) return 0 ;;
+        */Cache|*/Cache/|*/Cache/*) return 0 ;;
+        */cache2|*/cache2/|*/cache2/*) return 0 ;;
     esac
     return 1
 }
@@ -389,7 +445,9 @@ trash_put() {
         kb=$(du -sk "$dst" 2>/dev/null | awk '{print $1}')
         [ -z "$kb" ] && kb=0
         [ -d "$SESSION/manifest" ] && rm -f "$SESSION/manifest"
-        printf '%s\t%s\t%s\n' "$(date +%s)" "$p" "$kb" >> "$SESSION/manifest"
+        # 记 4 列：时间戳 / 原始路径 / 落盘文件名 / 大小KB。第 3 列让 restore 能精确找回，
+        # 不依赖 basename（重名时落盘名带 .RANDOM 后缀）。旧批次只有 3 列，restore 里兼容。
+        printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$p" "$(basename "$dst")" "$kb" >> "$SESSION/manifest"
         TRASHED=$((TRASHED + 1))
         TRASHKB=$((TRASHKB + kb))
         say "移入回收站 $p (${kb}KB)"
@@ -562,8 +620,303 @@ sys_junk_clean() {
     fi
 }
 
+# ---------- 额外缓存/残留清理（v1.3.24） ----------
+# 这些目标不进回收站：都是系统可重建的缓存或已废弃的安装包，直删省时间省空间。
+# 路径全部写死，不做通配递归，避免误伤。
+EXTRA_MSG="未执行"
+EXTRA_N=0
+EXTRA_KB=0
+EXTRA_SKIP=0
+
+# 额外清理同样尊重用户白名单：白名单里的路径/其子项一律不删。
+# （hard_denied 不在此处套用——本段目标全部写死，套用会让 /data/system、
+#  /data/local/tmp 下的既定目标整体失效；用户想保留就写进白名单.conf）
+extra_allowed() {
+    if whitelisted "$1"; then
+        say "跳过(白名单) $1"
+        EXTRA_SKIP=$((EXTRA_SKIP + 1))
+        return 1
+    fi
+    return 0
+}
+
+# 白名单里是否存在某路径的子项（用于避免整目录删除吞掉白名文件）
+white_prefix() {
+    [ -f "$WHITE_file" ] || return 1
+    while IFS= read -r w || [ -n "$w" ]; do
+        w="${w%$'\r'}"
+        case "$w" in ''|\#*) continue ;; esac
+        case "$w" in "$1"/*) return 0 ;; esac
+    done < "$WHITE_file"
+    return 1
+}
+
+# 额外清理的硬禁止路径：不论配置怎么开、白名单怎么写，都绝对不删。
+# /data/resource-cache 是 idmap 存放地，删掉会让 zygote SIGABRT、所有应用起不来。
+extra_forbidden() {
+    case "$1" in
+        /data/resource-cache|/data/resource-cache/*) return 0 ;;
+        /data/dalvik-cache|/data/dalvik-cache/*) return 0 ;;
+    esac
+    return 1
+}
+
+extra_rm() {
+    p="$1"
+    [ -e "$p" ] || return 0
+    if extra_forbidden "$p"; then
+        say "拒绝删除(硬禁止) $p"
+        EXTRA_SKIP=$((EXTRA_SKIP + 1))
+        return 0
+    fi
+    extra_allowed "$p" || return 0
+    # 目录内若含白名单子项，不整删，下钻逐项判断
+    if [ -d "$p" ] && ! [ -L "$p" ] && white_prefix "$p"; then
+        for x in "$p"/* "$p"/.[!.]* "$p"/..?*; do
+            [ -e "$x" ] || continue
+            extra_rm "$x"
+        done
+        return 0
+    fi
+    kb=$(du -sk "$p" 2>/dev/null | awk '{print $1}')
+    [ -z "$kb" ] && kb=0
+    if [ "$PrintX_DryRun" = "true" ]; then
+        say "演练-将删除(额外) $p (${kb}KB)"
+        EXTRA_N=$((EXTRA_N + 1))
+        EXTRA_KB=$((EXTRA_KB + kb))
+        return 0
+    fi
+    if rm -rf "$p" 2>/dev/null; then
+        EXTRA_N=$((EXTRA_N + 1))
+        EXTRA_KB=$((EXTRA_KB + kb))
+        say "删除(额外) $p (${kb}KB)"
+    fi
+}
+
+# 清空某目录下的所有条目，保留目录本身
+extra_empty_dir() {
+    d="$1"
+    [ -d "$d" ] || return 0
+    if extra_forbidden "$d"; then
+        say "拒绝清空(硬禁止) $d"
+        EXTRA_SKIP=$((EXTRA_SKIP + 1))
+        return 0
+    fi
+    extra_allowed "$d" || return 0
+    for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+        [ -e "$x" ] || continue
+        extra_rm "$x"
+    done
+}
+
+extra_clean() {
+    [ "$GATE" = "执行" ] || { EXTRA_MSG="跳过（空间充足）"; return 0; }
+
+    # 1. OTA / 更新包残留
+    if [ "$PrintX_OtaClean" = "true" ]; then
+        for d in /data/ota_package /data/updates /data/system/ota; do
+            extra_empty_dir "$d"
+        done
+    fi
+
+    # 2. 系统重建型缓存
+    # 严禁清 /data/resource-cache：其中是 idmap（系统资源覆盖映射），
+    # 只在开机时由系统生成，运行时删除会让 zygote fork 新进程时 SIGABRT，
+    # 导致所有新应用都无法启动（v1.3.25 真实事故）。已永久移出目标列表，
+    # 并在 extra_forbidden() 中兜底拦截。
+    if [ "$PrintX_SysCacheClean" = "true" ]; then
+        for d in /data/system/package_cache /data/system/heapdump; do
+            extra_empty_dir "$d"
+        done
+    fi
+
+    # 3. WebView / Chromium 缓存：只清 Cache 类目录内的内容
+    #    Cookies / Local Storage / IndexedDB 一律不动，避免掉登录态
+    if [ "$PrintX_WebViewClean" = "true" ]; then
+        find /data/data /data/user_de/0 -maxdepth 8 -type d -path "*/app_webview/*" \
+            \( -name Cache -o -name "Code Cache" -o -name GPUCache -o -name "HTTP Cache" -o -name CacheStorage \) 2>/dev/null > "$CONF_DIR/.extra.list"
+        while IFS= read -r d; do
+            [ -d "$d" ] || continue
+            extra_empty_dir "$d"
+        done < "$CONF_DIR/.extra.list"
+        rm -f "$CONF_DIR/.extra.list"
+    fi
+
+    # 4. 通用外部缓存（默认关闭，按过期天数）
+    if [ "$PrintX_AppDataCacheClean" = "true" ]; then
+        find /data/media/0/Android/data -maxdepth 3 -type d -name cache 2>/dev/null > "$CONF_DIR/.extra.list"
+        while IFS= read -r d; do
+            [ -d "$d" ] || continue
+            find "$d" -mindepth 1 -mtime +"$PrintX_AppDataCacheDays" 2>/dev/null > "$CONF_DIR/.extra.list2"
+            while IFS= read -r x; do
+                [ -e "$x" ] || continue
+                extra_rm "$x"
+            done < "$CONF_DIR/.extra.list2"
+        done < "$CONF_DIR/.extra.list"
+        rm -f "$CONF_DIR/.extra.list" "$CONF_DIR/.extra.list2"
+    fi
+
+    # 5. /data/local/tmp 超期文件（默认关闭，只删文件不删目录）
+    if [ "$PrintX_TmpClean" = "true" ]; then
+        find /data/local/tmp -mindepth 1 -maxdepth 1 -type f -mtime +"$PrintX_TmpKeepDays" 2>/dev/null > "$CONF_DIR/.extra.list"
+        while IFS= read -r x; do
+            [ -e "$x" ] || continue
+            extra_rm "$x"
+        done < "$CONF_DIR/.extra.list"
+        rm -f "$CONF_DIR/.extra.list"
+    fi
+
+    if [ "$PrintX_DryRun" = "true" ]; then
+        EXTRA_MSG="演练：命中 ${EXTRA_N} 项（${EXTRA_KB}KB）"
+    else
+        EXTRA_MSG="清理 ${EXTRA_N} 项，释放 ${EXTRA_KB}KB"
+    fi
+    [ "$EXTRA_SKIP" -gt 0 ] && EXTRA_MSG="$EXTRA_MSG，白名单跳过 ${EXTRA_SKIP} 项"
+    [ "$EXTRA_SKIP" -gt 0 ] && say "额外清理白名单跳过 ${EXTRA_SKIP} 项"
+}
+
 # ---------- 主流程 ----------
+# 子命令：只读/回收站操作，不进清理流程
+case "$MODE" in
+check)
+    shift
+    target="$*"
+    if [ -z "$target" ]; then
+        echo "用法：sh PrintX.sh check <路径>"
+        exit 1
+    fi
+    if [ ! -e "$target" ]; then
+        echo "路径不存在：$target"
+        exit 1
+    fi
+    echo "路径：$target"
+    if hard_denied "$target"; then
+        echo "结论：不会清理（硬保护路径）"
+        exit 0
+    fi
+    if extra_forbidden "$target"; then
+        echo "结论：不会清理（额外清理硬禁止路径：系统关键，删了会让应用无法启动）"
+        exit 0
+    fi
+    if whitelisted "$target" && ! forensic_path "$target" && ! junk_path "$target"; then
+        echo "结论：不会清理（命中白名单）"
+        exit 0
+    fi
+    _pkg=$(pkg_of_path "$target")
+    if [ -n "$_pkg" ]; then
+        echo "属于应用：$_pkg"
+        if [ "$PrintX_AllowAppData" != "true" ] && ! is_cache_path "$target"; then
+            echo "结论：不会清理（应用数据且不是缓存目录）"
+            exit 0
+        fi
+        if [ "$PrintX_SkipRunning" = "true" ] && pidof "$_pkg" >/dev/null 2>&1; then
+            echo "结论：本轮不清理（应用正在运行，进程退出后会清）"
+            exit 0
+        fi
+    fi
+    echo "结论：会被清理（进回收站，保留 ${PrintX_TrashDays} 天可还原）"
+    exit 0
+    ;;
+trash)
+    if [ ! -d "$TRASH" ]; then
+        echo "回收站为空"
+        exit 0
+    fi
+    printf '批次\t项数\t大小KB\n'
+    for d in $(ls "$TRASH" 2>/dev/null | sort -n); do
+        p="$TRASH/$d"
+        [ -d "$p" ] || continue
+        _n=$(grep -c . "$p/manifest" 2>/dev/null)
+        [ -n "$_n" ] || _n=0
+        _kb=$(du -sk "$p" 2>/dev/null | awk '{print $1}')
+        printf '%s\t%s\t%s\n' "$d" "$_n" "${_kb:-0}"
+    done
+    echo "---"
+    echo "还原：sh PrintX.sh restore <批次>"
+    echo "删除：sh PrintX.sh purge <批次|all>"
+    exit 0
+    ;;
+restore)
+    shift
+    batch="$1"
+    if [ -z "$batch" ]; then
+        echo "用法：sh PrintX.sh restore <批次>"
+        exit 1
+    fi
+    sess="$TRASH/$batch"
+    if [ ! -d "$sess" ]; then
+        echo "批次不存在：$batch"
+        exit 1
+    fi
+    if [ ! -f "$sess/manifest" ]; then
+        echo "批次没有清单，无法还原"
+        exit 1
+    fi
+    ok=0; bad=0
+    TAB=$(printf '\t')
+    while IFS="$TAB" read -r ts orig nm kb; do
+        [ -n "$orig" ] || continue
+        # 旧格式只有 3 列：落盘名就是 basename
+        [ -n "$nm" ] || nm=$(basename "$orig")
+        src="$sess/$nm"
+        if [ ! -e "$src" ]; then
+            echo "跳过（已不在回收站）：$orig"
+            bad=$((bad + 1))
+            continue
+        fi
+        dst="$orig"
+        [ -e "$dst" ] && dst="$orig.restored"
+        mkdir -p "$(dirname "$dst")" 2>/dev/null
+        if mv "$src" "$dst" 2>/dev/null; then
+            echo "已还原：$dst"
+            ok=$((ok + 1))
+        else
+            echo "还原失败：$orig"
+            bad=$((bad + 1))
+        fi
+    done < "$sess/manifest"
+    echo "完成：成功 $ok 项，失败 $bad 项"
+    [ "$bad" -eq 0 ] && rm -f "$sess/manifest" 2>/dev/null
+    rmdir "$sess" 2>/dev/null
+    exit 0
+    ;;
+purge)
+    shift
+    b="$1"
+    if [ -z "$b" ] || [ "$b" = "all" ]; then
+        rm -rf "$TRASH"/* 2>/dev/null
+        echo "已清空回收站"
+    elif [ -d "$TRASH/$b" ]; then
+        rm -rf "$TRASH/$b" 2>/dev/null
+        echo "已删除批次 $b"
+    else
+        echo "批次不存在：$b"
+    fi
+    exit 0
+    ;;
+esac
+
 rotate_log
+
+# ---------- 执行条件（省电、不打扰） ----------
+# 只在真实清理（MODE=all 且非演练）时判断，dry/trim/mem/子命令不受影响
+if [ "$MODE" = "all" ] && [ "$PrintX_DryRun" != "true" ]; then
+    if [ "$PrintX_OnlyCharging" = "true" ]; then
+        _bst=$(dumpsys battery 2>/dev/null | awk -F': *' '/ status:/ {print $2; exit}' | tr -dc '0-9')
+        # 2=充电中，5=已充满
+        if [ "$_bst" != "2" ] && [ "$_bst" != "5" ]; then
+            say "未在充电（status=${_bst:-未知}），跳过本轮"
+            exit 0
+        fi
+    fi
+    if [ "$PrintX_OnlyIdleScreen" = "true" ]; then
+        if ! dumpsys power 2>/dev/null | grep -q "Display Power: state=OFF"; then
+            say "屏幕点亮中，跳过本轮"
+            exit 0
+        fi
+    fi
+fi
+
 if [ "$MODE" = "mem" ]; then
     mem_reclaim
     echo "内存回收：$MEM_MSG"
@@ -618,6 +971,13 @@ fi
 
 sys_junk_clean
 
+extra_clean
+
+# idmap 守卫：每小时顺手自愈一次（幂等，正常时只做一次计数）
+if [ "${PrintX_IdmapGuard:-true}" = "true" ] && [ -f "$MODULE_PATH/idmap_guard.sh" ]; then
+    sh "$MODULE_PATH/idmap_guard.sh" --quiet >/dev/null 2>&1
+fi
+
 trash_purge
 
 # ---------- 计数（原子写入） ----------
@@ -640,6 +1000,7 @@ if [ "$PrintX_Summary" = "true" ]; then
         echo "系统缓存回收：$TRIM_MSG"
         echo "内存回收：$MEM_MSG"
         echo "系统垃圾清理：$JUNK_MSG"
+        echo "额外缓存清理：$EXTRA_MSG"
         echo "移入回收站：$TRASHED 项 / ${TRASHKB}KB"
         echo "回收站真删：$PURGED 项 / ${PURGEKB}KB"
         echo "直接删除：${DIR} 文件夹 / ${FILE} 文件"

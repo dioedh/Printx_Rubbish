@@ -1,0 +1,6 @@
+id=Printx_Rubbish
+name=缓存与空目录清理
+version=v1.3.22
+versionCode=46
+author=Delete&
+description=定时清理缓存、日志与空目录；应用数据默认受保护，删除先进回收站；低内存时按阈值回收内核缓存；日志与取证文件按保留天数清理（anr/tombstones/dropbox/log），并清理缩略图、LOST.DIR、跨平台垃圾文件与孤儿 apk

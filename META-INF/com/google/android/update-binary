@@ -1,0 +1,12 @@
+#!/sbin/sh
+umask 022
+OUTFD=$2
+ZIPFILE=$3
+mount /data 2>/dev/null
+if [ ! -f /data/adb/magisk/util_functions.sh ]; then
+  echo "! 需要 Magisk 环境"
+  exit 1
+fi
+. /data/adb/magisk/util_functions.sh
+install_module
+exit 0

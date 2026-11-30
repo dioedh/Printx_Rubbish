@@ -1,0 +1,1 @@
+0 * * * * /system/bin/sh /data/adb/modules/Printx_Rubbish/PrintX.sh

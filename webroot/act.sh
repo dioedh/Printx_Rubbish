@@ -7,12 +7,12 @@ MOD=/data/adb/modules/Printx_Rubbish
 CONF=/data/media/0/Android/PrintX/清理垃圾
 
 case "$1" in
-  clean)    /system/bin/sh "$MOD/PrintX.sh" >/dev/null 2>&1 ;;
-  dry)      /system/bin/sh "$MOD/PrintX.sh" dry >/dev/null 2>&1 ;;
-  mem)      /system/bin/sh "$MOD/PrintX.sh" mem >/dev/null 2>&1 ;;
-  purge)    /system/bin/sh "$MOD/PrintX.sh" purge all >/dev/null 2>&1 ;;
-  repo-on)  /system/bin/sh "$MOD/action.sh" on >/dev/null 2>&1 ;;
-  repo-off) /system/bin/sh "$MOD/action.sh" off >/dev/null 2>&1 ;;
+  clean)    /system/bin/sh "$MOD/printx.sh" clean >/dev/null 2>&1 ;;
+  dry)      /system/bin/sh "$MOD/printx.sh" dry >/dev/null 2>&1 ;;
+  mem)      /system/bin/sh "$MOD/printx.sh" mem >/dev/null 2>&1 ;;
+  purge)    /system/bin/sh "$MOD/printx.sh" purge all >/dev/null 2>&1 ;;
+  repo-on)  /system/bin/sh "$MOD/printx.sh" on >/dev/null 2>&1 ;;
+  repo-off) /system/bin/sh "$MOD/printx.sh" off >/dev/null 2>&1 ;;
 esac
 
 ver=$(sed -n 's/^version=//p' "$MOD/module.prop" 2>/dev/null | head -1)

@@ -1,6 +1,6 @@
 id=Printx_Rubbish
 name=缓存与空目录清理
-version=v1.6.1
-versionCode=55
+version=v1.7.0
+versionCode=56
 author=Delete&
 description=定时清理缓存、日志与空目录；应用数据默认受保护，删除先进回收站；低内存时回收内核缓存；清理 anr/tombstones/dropbox/log、缩略图、LOST.DIR、跨平台垃圾与孤儿 apk

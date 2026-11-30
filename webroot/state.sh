@@ -9,7 +9,7 @@ CONF=/data/media/0/Android/PrintX/清理垃圾
 ver=$(sed -n 's/^version=//p' "$MOD/module.prop" 2>/dev/null | head -1)
 code=$(sed -n 's/^versionCode=//p' "$MOD/module.prop" 2>/dev/null | head -1)
 crond=$(ps -A -o args 2>/dev/null | grep "crond -c $MOD/cron.d" | grep -v grep | wc -l | tr -d ' ')
-watch=$(ps -A -o args 2>/dev/null | grep "crond_watch" | grep -v grep | wc -l | tr -d ' ')
+watch=$(ps -A -o args 2>/dev/null | grep "printx.sh watch" | grep -v grep | wc -l | tr -d ' ')
 idmap=$(ls -1 /data/resource-cache 2>/dev/null | grep -c 'idmap$')
 repo=$(grep -m1 '^PrintX_RepoKey=' "$CONF/配置文件.conf" 2>/dev/null | sed 's/^[^=]*=//')
 trashn=$(ls "$CONF/.trash" 2>/dev/null | wc -l | tr -d ' ')

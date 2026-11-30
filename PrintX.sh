@@ -1,6 +1,24 @@
 #!/system/bin/sh
-# 缓存与空目录清理
+# 缓存与空目录清理 — 单一总脚本
 # 作者：Delete&
+#
+# 用法：sh printx.sh <命令>
+#   clean / 空        执行一轮清理
+#   dry               演练（只记日志，不实际删除/移动/回收）
+#   trim              仅系统缓存回收（pm trim-caches）
+#   mem               仅内存回收
+#   report            输出最近一次摘要
+#   check <路径>      判断某个路径会不会被清理
+#   trash             列出回收站批次
+#   restore <批次>    还原某批次
+#   purge <批次|all>  真删批次 / 清空回收站
+#   status            运行状态
+#   on | off | toggle 仓库跳转开关
+#   menu              Magisk「操作」按钮入口（状态 + 按需打开仓库）
+#   service           开机引导（根目录 service.sh 调用）
+#   watch             crond 存活看护（常驻）
+#   guard [--quiet]   idmap 守卫（幂等单次）
+#   volkey            音量键监听（常驻）
 #
 # 设计原则：
 #   1. 默认只清理明确的缓存/日志类路径，绝不触碰应用数据（databases / files / lib / assets / plugins）。
@@ -10,24 +28,54 @@
 #   5. 删除先进回收站，到期或超配额才真删，误删可回滚。
 #   6. 可按剩余空间触发：空间充足时跳过目录清理，只做系统级缓存回收。
 #   7. 内存回收走真实内核路径（drop_caches 等），不做"先吃满再释放"的表演式清理。
-#
-# 用法：sh PrintX.sh [dry|trim|mem|report]
-#   dry    = 只记录将做什么，不实际删除/移动/回收
-#   trim   = 只调用系统缓存回收（pm trim-caches）
-#   mem    = 只做内存回收（drop_caches / 可选 am kill-all）
-#   report = 输出最近一次摘要
 
-MODULE_PATH="${MODULE_PATH:-/data/adb/modules/Printx_Rubbish}"
-CONF_DIR="/data/media/0/Android/PrintX/清理垃圾"
+CMD="$1"
+
+# ---------- 定位模块根 ----------
+# 优先级：PX_MODULE_PATH（测试/沙箱）> 脚本自身所在目录（Magisk 在模块根执行）> 常见模块路径
+MODULE_PATH="${PX_MODULE_PATH:-}"
+if [ -z "$MODULE_PATH" ]; then
+    _self=$(dirname "$0" 2>/dev/null)
+    if [ -n "$_self" ] && [ -f "$_self/module.prop" ]; then
+        MODULE_PATH=$(cd "$_self" 2>/dev/null && pwd)
+    fi
+fi
+if [ -z "$MODULE_PATH" ]; then
+    for _base in /data/adb/modules /data/adb/ksu/modules /data/adb/ap/modules; do
+        if [ -d "$_base/Printx_Rubbish" ]; then
+            MODULE_PATH="$_base/Printx_Rubbish"
+            break
+        fi
+    done
+fi
+[ -z "$MODULE_PATH" ] && MODULE_PATH="/data/adb/modules/Printx_Rubbish"
+
+CONF_DIR="${PX_CONF_DIR:-/data/media/0/Android/PrintX/清理垃圾}"
 CONF_file="$CONF_DIR/配置文件.conf"
 BLACK_file="$CONF_DIR/黑名单.conf"
 WHITE_file="$CONF_DIR/白名单.conf"
 LOG_file="$CONF_DIR/Clear.log"
 TIMES_file="$CONF_DIR/Times"
 SUM_file="$CONF_DIR/最近一次.txt"
+GUARD_LOG="$CONF_DIR/IdmapGuard.log"
 TRASH="$CONF_DIR/.trash"
 
+# 运行时文件（锁/FIFO/pid）不放 sdcard：FUSE 上被 MediaProvider 或清理流程删过，
+# 真机上出现过锁目录莫名消失。默认落 /data/adb/PrintX/run（ext4，root 独占）；
+# 沙箱传了 PX_CONF_DIR 时跟着它走，避免和真机实例抢同一把锁。
+if [ -n "${PX_RUN_DIR:-}" ]; then
+    RUN_DIR="$PX_RUN_DIR"
+elif [ -n "${PX_CONF_DIR:-}" ]; then
+    RUN_DIR="$CONF_DIR/run"
+else
+    RUN_DIR="/data/adb/PrintX/run"
+fi
+
 mkdir -p "$CONF_DIR" 2>/dev/null
+mkdir -p "$RUN_DIR" 2>/dev/null
+chmod 700 "$RUN_DIR" 2>/dev/null
+
+say() { echo "$(date +"%Y-%m-%d %H:%M:%S") $1" >> "$LOG_file" 2>/dev/null; }
 
 # ---------- 默认配置 ----------
 if [ ! -f "$CONF_file" ]; then
@@ -176,7 +224,7 @@ PrintX_Schedule=${PrintX_Schedule:-hourly}
 PrintX_OnlyCharging=${PrintX_OnlyCharging:-false}
 PrintX_OnlyIdleScreen=${PrintX_OnlyIdleScreen:-false}
 
-# 额外缓存/残留清理（v1.3.24）
+# 额外缓存/残留清理
 PrintX_OtaClean=${PrintX_OtaClean:-true}
 PrintX_SysCacheClean=${PrintX_SysCacheClean:-false}
 PrintX_WebViewClean=${PrintX_WebViewClean:-true}
@@ -189,15 +237,781 @@ PrintX_TmpKeepDays=${PrintX_TmpKeepDays:-7}
 PrintX_IdmapGuard=${PrintX_IdmapGuard:-true}
 PrintX_IdmapMin=${PrintX_IdmapMin:-30}
 
+PrintX_RepoKey=${PrintX_RepoKey:-true}
+PrintX_RepoURL=${PrintX_RepoURL:-https://github.com/dioedh?tab=repositories}
+
+# ---------- 子命令归一 ----------
+# 未知子命令必须报错退出，绝不落进清理主流程：
+# 手打错一个字（如 dyr）就静默跑一次真清理，是危险行为。
 MODE="all"
-[ "$1" = "dry" ] && PrintX_DryRun=true
-[ "$1" = "trim" ] && MODE="trim"
-[ "$1" = "mem" ] && MODE="mem"
-[ "$1" = "report" ] && MODE="report"
-[ "$1" = "check" ] && MODE="check"
-[ "$1" = "trash" ] && MODE="trash"
-[ "$1" = "restore" ] && MODE="restore"
-[ "$1" = "purge" ] && MODE="purge"
+case "$CMD" in
+    ""|clean)   MODE="all" ;;
+    dry)        PrintX_DryRun=true; MODE="all" ;;
+    trim|mem|report|check|trash|restore|purge) MODE="$CMD" ;;
+    *)          MODE="" ;;
+esac
+# =====================================================================
+# service —— 开机引导（由模块根目录 service.sh 调用）
+# =====================================================================
+if [ "$CMD" = "service" ]; then
+
+    while [ "$(getprop sys.boot_completed)" != "1" ]; do
+        sleep 3
+    done
+    sleep 5
+
+    # 单实例：两个引导并发跑会互相踩——一个正在清 repo_key.lock、另一个刚建好锁，
+    # 结果锁被删掉（真机 14:25:38 出现过 reacquire）；两个还会各起一个 crond 和一份监听。
+    # 用 mkdir 原子锁把整段串行化，后来者等前面那个跑完（正常 3~5 秒）。
+    SVC_LOCK="$RUN_DIR/service.lock"
+    SVC_OWNER=0
+    release_svc_lock() { [ "$SVC_OWNER" = "1" ] && rm -rf "$SVC_LOCK" 2>/dev/null; }
+    trap release_svc_lock EXIT
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+        if mkdir "$SVC_LOCK" 2>/dev/null; then
+            echo $$ > "$SVC_LOCK/pid" 2>/dev/null
+            SVC_OWNER=1
+            break
+        fi
+        _h=$(cat "$SVC_LOCK/pid" 2>/dev/null)
+        if [ -n "$_h" ] && [ -d "/proc/$_h" ] && tr "\0" " " < "/proc/$_h/cmdline" 2>/dev/null | grep -q "printx.sh service"; then
+            sleep 1
+            _i=$((_i + 1))
+            continue
+        fi
+        # 持有者已死（被 kill -9 或换版本）：接管
+        rm -rf "$SVC_LOCK" 2>/dev/null
+        _i=$((_i + 1))
+    done
+
+    # 找可用的 crond：只接受绝对路径且可执行的真二进制
+    # 开机环境 PATH 里可能有裸名 crond（command -v 只返回 "crond"），它在 nohup 下不可执行，
+    # 起不来 → 定时清理静默失效。裸名一律判无效，回退到 busybox。
+    CROND_BIN=""
+    CROND_APPLET=""
+    _cv="$(command -v crond 2>/dev/null)"
+    case "$_cv" in
+        /*)
+            if [ -x "$_cv" ]; then
+                CROND_BIN="$_cv"
+                CROND_APPLET=""
+            fi
+            ;;
+    esac
+    if [ -z "$CROND_BIN" ]; then
+        for bb in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
+            if [ -x "$bb" ]; then
+                CROND_BIN="$bb"
+                CROND_APPLET="crond"
+                break
+            fi
+        done
+    fi
+    if [ -z "$CROND_BIN" ]; then
+        mp="$(magisk --path 2>/dev/null)"
+        if [ -n "$mp" ] && [ -x "$mp/.magisk/busybox/busybox" ]; then
+            CROND_BIN="$mp/.magisk/busybox/busybox"
+            CROND_APPLET="crond"
+        fi
+    fi
+
+    # 写 crond 异常日志，同时做 64KB 轮转（只追加会无限增长）
+    miss_log() {
+        _f="$MODULE_PATH/crond-miss.log"
+        if [ -f "$_f" ]; then
+            _sz=$(wc -c < "$_f" 2>/dev/null)
+            [ -n "$_sz" ] && [ "$_sz" -ge 65536 ] && mv -f "$_f" "$_f.1" 2>/dev/null
+        fi
+        echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$_f" 2>/dev/null
+    }
+
+    # 起 crond（幂等：已有本模块 crond 就不动）
+    start_crond() {
+        if [ -z "$CROND_BIN" ]; then
+            miss_log "未找到可用 crond，定时清理未启动"
+            return 1
+        fi
+        ps -A -o args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | grep -q . && return 0
+        if [ -n "$CROND_APPLET" ]; then
+            nohup "$CROND_BIN" "$CROND_APPLET" -c "$MODULE_PATH/cron.d" >/dev/null 2>&1 &
+        else
+            nohup "$CROND_BIN" -c "$MODULE_PATH/cron.d" >/dev/null 2>&1 &
+        fi
+        # 回验：起完最多等 3 秒确认进程真在，不在就记一条
+        # 之前只看 ps 不校验结果，crond 实际没起来也要等到下一个整点才发现
+        _cn=0
+        while [ "$_cn" -lt 3 ]; do
+            sleep 1
+            _cn=$((_cn + 1))
+            ps -A -o args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | grep -q . && return 0
+        done
+        miss_log "crond 启动后仍未出现（BIN=$CROND_BIN APPLET=$CROND_APPLET）"
+        return 1
+    }
+
+    # 起 crond 存活看护（幂等：pid 文件指向的看护还活着就不重复起）
+    # crond 偶发退出后不会自恢复，定时清理会静默失效，每 60 秒确认一次。
+    # 只在真机模式启动：沙箱测试传了 PX_MODULE_PATH，不起看护，避免污染用例计数。
+    # 看护由 `printx.sh watch` 承担，PID 由它自己 echo $$ 写入。
+    start_watch() {
+        [ -n "$CROND_BIN" ] || return 0
+        [ -z "${PX_MODULE_PATH:-}" ] || return 0
+        _wp=$(cat "$RUN_DIR/crond_watch.pid" 2>/dev/null)
+        if [ -n "$_wp" ] && [ -d "/proc/$_wp" ] && [ "$_wp" != "$$" ] && [ "$_wp" != "$PPID" ]; then
+            # 光有进程号不够：历史版本可能把无关进程的号写进来，必须确认 cmdline 是看护
+            if tr '\0' ' ' < "/proc/$_wp/cmdline" 2>/dev/null | grep -q "printx.sh watch"; then
+                return 0
+            fi
+        fi
+        rm -f "$RUN_DIR/crond_watch.pid" 2>/dev/null
+        MODULE_PATH="$MODULE_PATH" RUN_DIR="$RUN_DIR" \
+            nohup sh "$MODULE_PATH/printx.sh" watch >/dev/null 2>&1 &
+    }
+
+    # 抢不到 service.lock 时不能整体退出：持锁者可能卡住或正在换版本，
+    # 直接 exit 会让 crond 与看护长期缺失、定时清理静默失效。
+    # 这里只做幂等兜底：缺 crond 补 crond、缺看护补看护，不碰监听与共享文件。
+    if [ "$SVC_OWNER" != "1" ]; then
+        start_crond
+        start_watch
+        exit 0
+    fi
+
+    # 清理旧版拆分布局留下的脚本：合并成 printx.sh 后它们已无引用，
+    # 留着会被旧的 cron.d/root 或残留进程继续拉起，造成两套逻辑同时跑。
+    rm -f "$MODULE_PATH/PrintX.sh" "$MODULE_PATH/repo-key.sh" \
+          "$MODULE_PATH/crond_watch.sh" "$MODULE_PATH/idmap_guard.sh" 2>/dev/null
+
+    mkdir -p "$MODULE_PATH/cron.d"
+    # cron 表达式必须按真实模块根和配置生成：路径写死 /data/adb/modules 时，
+    # KernelSU/APatch 上定时任务会静默失效
+    PX_SCHED=${PrintX_Schedule:-hourly}
+    case "$PX_SCHED" in
+        6h) CRON_SPEC="0 */6 * * *" ;;
+        daily) CRON_SPEC="0 4 * * *" ;;
+        *) CRON_SPEC="0 * * * *" ;;
+    esac
+    echo "$CRON_SPEC /system/bin/sh $MODULE_PATH/printx.sh clean" > "$MODULE_PATH/cron.d/root"
+    chmod 755 "$MODULE_PATH/printx.sh" "$MODULE_PATH/service.sh" "$MODULE_PATH/action.sh" 2>/dev/null
+
+    # 停掉本模块旧的 crond（停完等一下再起，避免 ps 还看得到旧进程导致 start_crond 跳过）
+    for pid in $(ps -A -o pid,args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | awk '{print $1}'); do
+        kill "$pid" 2>/dev/null
+    done
+    sleep 1
+
+    start_crond
+    start_watch
+
+    # idmap 守卫：/data/resource-cache 被清空会让 zygote SIGABRT、所有新应用起不来。
+    # 后台跑，幂等，数量正常时只做一次计数就退出，不拖慢开机。
+    (sh "$MODULE_PATH/printx.sh" guard --quiet >/dev/null 2>&1 &)
+
+    # 音量上键跳转作者仓库（可在配置里关闭）
+    REPO_ENABLED=${PrintX_RepoKey:-true}
+
+    # 先停掉旧的监听进程：kill -9 + 最多 3 轮确认
+    # （旧版本没有 trap，TERM 杀不掉读设备子进程；只发 TERM 还会留下孤儿）
+    for round in 1 2 3; do
+        pids=$(ps -A -o pid,args 2>/dev/null | grep "$MODULE_PATH/printx.sh volkey" | grep -v grep | awk '{print $1}')
+        [ -z "$pids" ] && break
+        for pid in $pids; do
+            for c in $(ps -A -o pid,ppid 2>/dev/null | awk -v pp="$pid" '$2==pp {print $1}'); do
+                kill -9 "$c" 2>/dev/null
+            done
+            kill -9 "$pid" 2>/dev/null
+        done
+        sleep 1
+    done
+
+    # 清掉孤儿读设备进程：按可识别标记匹配（reader 读的是 $RUN_DIR/ev_* 符号链接）。
+    # 按 "裸 getevent" 全局匹配会误杀别的模块被 init 收养的同类进程；
+    # 用路径标记后既精确、又能抓到 timeout 包装被杀后剩下的裸 getevent。
+    for pid in $(ps -A -o pid,ppid,args 2>/dev/null | awk -v tag="$RUN_DIR/ev_" \
+        '$2==1 && /getevent/ && index($0, tag) > 0 {print $1}'); do
+        for c in $(ps -A -o pid,ppid 2>/dev/null | awk -v pp="$pid" '$2==pp {print $1}'); do
+            kill -9 "$c" 2>/dev/null
+        done
+        kill -9 "$pid" 2>/dev/null
+    done
+
+    rm -rf "$RUN_DIR/repo_key.lock" 2>/dev/null
+    rm -f "$RUN_DIR/repo_key.pid" "$RUN_DIR/repo_key_gv.pid" "$RUN_DIR/repo_key.fifo" 2>/dev/null
+    # 早期版本把运行时文件放在 sdcard 配置目录，升级后清掉残留
+    rm -rf "$CONF_DIR/.repo_key.lock" 2>/dev/null
+    rm -f "$CONF_DIR/.repo_key.pid" "$CONF_DIR/.repo_key_gv.pid" "$CONF_DIR/.repo_key.fifo" "$CONF_DIR/.repo_key_lastup" "$CONF_DIR/.repo_key_lock.log" 2>/dev/null
+
+    if [ "$REPO_ENABLED" = "true" ]; then
+        PX_MODULE_PATH="$MODULE_PATH" PX_CONF_DIR="$CONF_DIR" PX_RUN_DIR="$RUN_DIR" \
+            nohup sh "$MODULE_PATH/printx.sh" volkey >/dev/null 2>&1 &
+    fi
+
+    exit 0
+fi
+# =====================================================================
+# watch —— crond 存活看护（常驻进程）
+# 早前实现在引导里用 `&` + `echo $!` 记 PID，但 Magisk 冷启动的 busybox sh 下
+# $! 取到的是脚本自身 PID，导致「pid 文件指向的进程存在 → 判定看护已在跑 → 不再启动」，
+# crond 缺失时没人拉起，定时清理静默失效。现在 PID 由本进程自己 echo $$ 写入。
+# =====================================================================
+if [ "$CMD" = "watch" ]; then
+    # 解析 crond：只接受绝对路径且可执行的真二进制
+    CROND_BIN=""
+    CROND_APPLET=""
+    _cv="$(command -v crond 2>/dev/null)"
+    case "$_cv" in
+        /*)
+            if [ -x "$_cv" ]; then
+                CROND_BIN="$_cv"
+                CROND_APPLET=""
+            fi
+            ;;
+    esac
+    if [ -z "$CROND_BIN" ]; then
+        for bb in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
+            if [ -x "$bb" ]; then
+                CROND_BIN="$bb"
+                CROND_APPLET="crond"
+                break
+            fi
+        done
+    fi
+    [ -z "$CROND_BIN" ] && exit 0
+
+    miss_log() {
+        _f="$MODULE_PATH/crond-miss.log"
+        if [ -f "$_f" ]; then
+            _sz=$(wc -c < "$_f" 2>/dev/null)
+            [ -n "$_sz" ] && [ "$_sz" -ge 65536 ] && mv -f "$_f" "$_f.1" 2>/dev/null
+        fi
+        echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$_f" 2>/dev/null
+    }
+
+    # 单实例：已有别的看护在跑就退出。
+    # 引导里的 pid 判定可能因会话重启/重复触发失效，看护自己再兜一层。
+    _wpid=$(cat "$RUN_DIR/crond_watch.pid" 2>/dev/null)
+    if [ -n "$_wpid" ] && [ "$_wpid" != "$$" ] && [ -d "/proc/$_wpid" ] \
+        && tr '\0' ' ' < "/proc/$_wpid/cmdline" 2>/dev/null | grep -q "printx.sh watch"; then
+        exit 0
+    fi
+
+    echo $$ > "$RUN_DIR/crond_watch.pid" 2>/dev/null
+
+    while [ -d "$MODULE_PATH" ]; do
+        if ! ps -A -o args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | grep -q . ; then
+            if [ -n "$CROND_APPLET" ]; then
+                nohup "$CROND_BIN" "$CROND_APPLET" -c "$MODULE_PATH/cron.d" >/dev/null 2>&1 &
+            else
+                nohup "$CROND_BIN" -c "$MODULE_PATH/cron.d" >/dev/null 2>&1 &
+            fi
+            miss_log "crond 不在，已由看护重起"
+        fi
+        sleep 60
+    done
+    exit 0
+fi
+
+# =====================================================================
+# guard —— idmap 守卫（幂等单次）
+# /data/resource-cache 下的 idmap 是 zygote fork 新进程时必须打开的资源覆盖映射。
+# 运行时被清空会让 zygote 直接 SIGABRT，所有新应用都起不来（v1.3.25 事故）。
+# 数量正常立即退出；缺失则按 dumpsys overlay 清单重建。不做任何删除动作。
+# =====================================================================
+if [ "$CMD" = "guard" ]; then
+    GUARD=${PrintX_IdmapGuard:-true}
+    MIN=${PrintX_IdmapMin:-30}
+    QUIET=0
+    [ "$2" = "--quiet" ] && QUIET=1
+
+    glog() { echo "$(date '+%F %T') $1" >> "$GUARD_LOG" 2>/dev/null; [ "$QUIET" = "1" ] || echo "$1"; }
+    clog() { say "$1"; }
+
+    [ "$GUARD" = "true" ] || { [ "$QUIET" = "1" ] || echo "idmap 守卫：已关闭"; exit 0; }
+
+    D=/data/resource-cache
+    cur=0
+    if [ -d "$D" ]; then
+        cur=$(ls -1 "$D" 2>/dev/null | grep -c 'idmap$')
+    fi
+
+    # 快速路径：上次校验记录的应有数量比当前数量少/相等，说明没缺，直接退出。
+    # 但每 24 小时强制完整校验一次：系统 OTA 后 overlay 清单可能变多，
+    # 只比数量会漏检（清单 34 个而缓存记 31 个时，31 >= 31 会误判正常）。
+    CACHE="$CONF_DIR/.idmapguard.n"
+    STAMP="$CONF_DIR/.idmapguard.ts"
+    EXPECT=$(cat "$CACHE" 2>/dev/null)
+    LAST=$(cat "$STAMP" 2>/dev/null)
+    NOW=$(date +%s)
+    FORCE=1
+    if [ -n "$LAST" ]; then
+        case "$LAST" in
+            ''|*[!0-9]*) FORCE=1 ;;
+            *) [ $((NOW - LAST)) -lt 86400 ] && FORCE=0 ;;
+        esac
+    fi
+    if [ "$FORCE" = "0" ] && [ -n "$EXPECT" ] && [ "$cur" -ge "$EXPECT" ]; then
+        [ "$QUIET" = "1" ] || echo "idmap 守卫：正常（${cur} 个）"
+        exit 0
+    fi
+
+    # 逐项精确校验：清单里每一个 idmap 都要在，缺哪个补哪个。
+    # （不用「数量 ≥ 阈值就跳过」的门控——缺 1 个时数量仍可能达标，会漏检。）
+    RAW="$CONF_DIR/.idmapguard.raw"
+    mkdir -p "$CONF_DIR" 2>/dev/null
+    if ! dumpsys overlay > "$RAW" 2>/dev/null || [ ! -s "$RAW" ]; then
+        rm -f "$RAW" 2>/dev/null
+        if [ "$cur" -ge "$MIN" ]; then
+            [ "$QUIET" = "1" ] || echo "idmap 守卫：dumpsys 不可用，按数量判断正常（${cur} 个）"
+        else
+            glog "dumpsys overlay 不可用且 idmap 仅 ${cur} 个 < ${MIN}，无法自动重建"
+            clog "idmap 守卫：清单不可得且仅 ${cur} 个 idmap，请手动重建"
+        fi
+        exit 0
+    fi
+
+    ok=0
+    bad=0
+    tgt=""
+    path=""
+    state=""
+    while IFS= read -r ln; do
+        case "$ln" in
+            "  mTargetPackageName"*) tgt=$(printf '%s' "$ln" | sed 's/^[^:]*: //') ;;
+            "  mBaseCodePath"*) path=$(printf '%s' "$ln" | sed 's/^[^:]*: //') ;;
+            "  mState"*) state=$(printf '%s' "$ln" | sed 's/^[^:]*: //') ;;
+            "}"*)
+                if [ "$state" = "STATE_ENABLED" ] && [ -n "$tgt" ] && [ -n "$path" ]; then
+                    case "$path" in
+                        *.frro) : ;;
+                        *)
+                            if [ "$tgt" = "android" ]; then
+                                tapk=/system/framework/framework-res.apk
+                            else
+                                tapk=$(pm path "$tgt" 2>/dev/null | head -1 | sed 's/^package://')
+                            fi
+                            if [ -f "$tapk" ] && [ -f "$path" ]; then
+                                enc=$(printf '%s' "$path" | sed 's|^/||; s|/|@|g')
+                                out="$D/${enc}@idmap"
+                                if [ ! -f "$out" ]; then
+                                    if idmap2 create --target-apk-path "$tapk" --overlay-apk-path "$path" \
+                                            --idmap-path "$out" --ignore-overlayable >/dev/null 2>&1; then
+                                        ok=$((ok + 1))
+                                    else
+                                        bad=$((bad + 1))
+                                    fi
+                                fi
+                            fi
+                            ;;
+                    esac
+                fi
+                tgt=""; path=""; state=""
+                ;;
+        esac
+    done < "$RAW"
+    rm -f "$RAW" 2>/dev/null
+
+    chown system:system "$D"/*@idmap 2>/dev/null
+    chmod 644 "$D"/*@idmap 2>/dev/null
+    restorecon -R "$D" 2>/dev/null || chcon u:object_r:resourcecache_data_file:s0 "$D"/*@idmap 2>/dev/null
+
+    now=$(ls -1 "$D" 2>/dev/null | grep -c 'idmap$')
+    [ "$now" -gt 0 ] && echo "$now" > "$CACHE" 2>/dev/null
+    date +%s > "$STAMP" 2>/dev/null
+    if [ "$ok" -eq 0 ] && [ "$bad" -eq 0 ]; then
+        [ "$QUIET" = "1" ] || echo "idmap 守卫：正常（${now} 个，清单逐项校验通过）"
+    else
+        glog "重建完成：新建 ${ok} 个，失败 ${bad} 个，现有 ${now} 个"
+        clog "idmap 守卫：新建 ${ok} 个（失败 ${bad}），现有 ${now} 个"
+        [ "$QUIET" = "1" ] && echo "补齐 ${ok} 个（失败 ${bad}），现有 ${now}"
+    fi
+    exit 0
+fi
+# =====================================================================
+# volkey —— 音量键监听（常驻进程）
+# 手势：
+#   音量上键连按两次（2 秒内）→ 打开作者仓库（受 PrintX_RepoKey 开关控制）
+#   音量下键连按两次（2 秒内）→ 关闭仓库跳转开关
+# 仅 Magisk 前台才响应，避免日常调音量时误弹浏览器。
+# =====================================================================
+if [ "$CMD" = "volkey" ]; then
+    LOCK="$RUN_DIR/repo_key.pid"
+    FIFO="$RUN_DIR/repo_key.fifo"
+    GV_PID="$RUN_DIR/repo_key_gv.pid"
+    LASTUP="$RUN_DIR/repo_key_lastup"
+    LOCK_LOG="$RUN_DIR/repo_key_lock.log"
+    RepoURL=${PrintX_RepoURL:-https://github.com/dioedh?tab=repositories}
+
+    # 读设备单次存活上限（秒）。靠它把"本模块的孤儿 reader"与其他模块
+    # （如 ccb 用 timeout 30）区分开。
+    # 取 15 秒是有意的：主循环阻塞在 FIFO 的 read 上时轮不到锁自检，
+    # 锁/FIFO 被外部删掉后唯一的自愈时机就是 reader 到期（read 拿到 EOF，循环重来）。
+    READER_TIMEOUT=15
+
+    # 不能硬编码事件设备号：重启/热加载后编号会变。
+    # 而且音量上、下键在这台机器上分属不同设备：上键在 pmic_resin，下键在 gpio-keys。
+    # 只扫 KEY_VOLUMEUP 会永远收不到下键事件；所以要扫两个键，
+    # 并排除耳机按键/触控/haptics 这类也上报音量键的设备（否则戴耳机会误触发）。
+    # 每个候选设备都要能阻塞读才收：多设备一起交给 getevent 时只要一个打不开就整体退出。
+    pick_dev() {
+        for d in $(getevent -pl 2>/dev/null | awk '
+            /^add device/ {dev=$NF; name=""}
+            /^  name:/ {name=$0}
+            /KEY_VOLUMEUP|KEY_VOLUMEDOWN/ {
+                if (name ~ /Headset|Button Jack|hapic|haptics|touchpanel|Hall|uinput/) next
+                print dev
+            }
+        ' | sort -u); do
+            [ -e "$d" ] || continue
+            timeout 1 getevent -l "$d" >/dev/null 2>&1
+            [ $? = 124 ] && echo "$d"
+        done
+    }
+
+    LOCK_DIR="$RUN_DIR/repo_key.lock"
+    OWNER=0
+
+    # 回收孤儿读设备进程：按可识别标记匹配。
+    # reader 读的是 $RUN_DIR/ev_<name> 符号链接，所以本模块任何 getevent 的 cmdline 里都含这个路径。
+    # 这样 timeout 包装被杀后留下的裸 getevent 也能抓到，且绝不会碰到别的模块的读设备进程。
+    kill_orphans() {
+        for p in $(ps -A -o pid,ppid,args 2>/dev/null | awk -v tag="$RUN_DIR/ev_" \
+            '$2==1 && /getevent/ && index($0, tag) > 0 {print $1}'); do
+            for c in $(ps -A -o pid,ppid 2>/dev/null | awk -v pp="$p" '$2==pp {print $1}'); do
+                kill -9 "$c" 2>/dev/null
+            done
+            kill -9 "$p" 2>/dev/null
+        done
+    }
+
+    stop_reader() {
+        [ -f "$GV_PID" ] || return 0
+        # GV_PID 可能有多行（一个设备一个 reader）
+        while read -r rp; do
+            [ -n "$rp" ] || continue
+            # 先杀子进程（真正的 getevent），再杀 timeout 包装，避免只死一半
+            for c in $(ps -A -o pid,ppid 2>/dev/null | awk -v pp="$rp" '$2==pp {print $1}'); do
+                kill -9 "$c" 2>/dev/null
+            done
+            kill -9 "$rp" 2>/dev/null
+        done < "$GV_PID"
+        rm -f "$GV_PID" 2>/dev/null
+    }
+
+    # 只有锁属主才清理共享资源：落败实例（同一配置目录里的第二个启动者）退出时
+    # 不能删别人的锁、更不能杀掉别人的读设备进程
+    cleanup() {
+        [ "$OWNER" = "1" ] || return 0
+        OWNER=0
+        stop_reader
+        rm -f "$FIFO" 2>/dev/null
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        # 顺手清掉早期版本留在 sdcard 上的同名文件
+        rm -rf "$CONF_DIR/.repo_key.lock" 2>/dev/null
+        rm -f "$CONF_DIR/.repo_key.fifo" "$CONF_DIR/.repo_key_gv.pid" "$CONF_DIR/.repo_key.pid" "$CONF_DIR/.repo_key_lastup" "$CONF_DIR/.repo_key_lock.log" 2>/dev/null
+        lock_log "release pid=$$"
+    }
+
+    # 注意：sh 的 TERM/INT/HUP 处理函数返回后会继续执行原脚本，只有 EXIT 才会自动退出。
+    # 所以信号必须自己 exit，否则"被杀"的实例会继续跑，变成第二个监听。
+    on_signal() { cleanup; exit 0; }
+    trap cleanup EXIT
+    trap on_signal INT TERM HUP
+
+    lock_log() { echo "$(date +"%Y-%m-%d %H:%M:%S") $1" >> "$LOCK_LOG" 2>/dev/null; }
+
+    # 仅 Magisk 前台才响应手势（对齐 ccb-volkey：避免日常调音量时误弹浏览器）
+    # 测试/沙箱可设 PX_VOLKEY_FORCE=1 绕过前台判定
+    magisk_fg() {
+        [ "${PX_VOLKEY_FORCE:-0}" = "1" ] && return 0
+        dumpsys window 2>/dev/null | grep -m1 'mCurrentFocus' | grep -q 'magisk'
+    }
+
+    # 单实例：用 mkdir 做原子锁（先检查后写 pid 的写法有竞态，并发启动会起出两份）
+    acquire_lock() {
+        tries=0
+        while [ "$tries" -lt 2 ]; do
+            if mkdir "$LOCK_DIR" 2>/dev/null; then
+                echo $$ > "$LOCK_DIR/pid" 2>/dev/null
+                echo $$ > "$LOCK_DIR/.keep" 2>/dev/null
+                OWNER=1
+                trap cleanup EXIT
+                trap on_signal INT TERM HUP
+                lock_log "acquire pid=$$"
+                return 0
+            fi
+            holder=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+            if [ -n "$holder" ] && [ -d "/proc/$holder" ] && tr "\0" " " < "/proc/$holder/cmdline" 2>/dev/null | grep -q "printx.sh volkey"; then
+                lock_log "refuse pid=$$ holder=$holder"
+                return 1
+            fi
+            # 持有者已死（或换版本后残留）：接管
+            lock_log "takeover pid=$$ stale_holder=$holder"
+            rm -rf "$LOCK_DIR" 2>/dev/null
+            tries=$((tries + 1))
+        done
+        return 1
+    }
+
+    # 真机上出现过锁目录莫名消失（实例还活着但已无锁 = 单实例保护失效），
+    # 所以每轮都自检一次：锁不在或 pid 不是自己，就地重建；被人占了才退出。
+    ensure_lock() {
+        if [ -d "$LOCK_DIR" ] && [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ]; then
+            return 0
+        fi
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            echo $$ > "$LOCK_DIR/pid" 2>/dev/null
+            echo $$ > "$LOCK_DIR/.keep" 2>/dev/null
+            lock_log "reacquire pid=$$ (锁曾丢失)"
+            return 0
+        fi
+        holder=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+        if [ -n "$holder" ] && [ -d "/proc/$holder" ] && tr "\0" " " < "/proc/$holder/cmdline" 2>/dev/null | grep -q "printx.sh volkey"; then
+            lock_log "lost-to pid=$holder self=$$"
+            return 1
+        fi
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            echo $$ > "$LOCK_DIR/pid" 2>/dev/null
+            echo $$ > "$LOCK_DIR/.keep" 2>/dev/null
+            lock_log "reacquire-after-takeover pid=$$"
+            return 0
+        fi
+        return 1
+    }
+
+    # 落败实例：直接退出，不装 trap，不碰任何共享文件
+    acquire_lock || exit 0
+    kill_orphans
+
+    # 双击判定的时间戳跨 reader 重建、跨进程重启都要保留，落到文件里
+    lastup=0
+    lastdn=0
+    if [ -f "$LASTUP" ]; then
+        _lu=$(awk '{print $1}' "$LASTUP" 2>/dev/null)
+        _ld=$(awk '{print $2}' "$LASTUP" 2>/dev/null)
+        _now=$(date +%s)
+        case "$_lu" in ''|*[!0-9]*) _lu=0;; esac
+        case "$_ld" in ''|*[!0-9]*) _ld=0;; esac
+        [ "$_lu" -gt 0 ] && [ $((_now - _lu)) -le 2 ] && lastup=$_lu
+        [ "$_ld" -gt 0 ] && [ $((_now - _ld)) -le 2 ] && lastdn=$_ld
+    fi
+    save_ts() { echo "$lastup $lastdn" > "$LASTUP" 2>/dev/null; }
+
+    CUR_DEV=""
+
+    # 读设备改用 FIFO + 记录 pid：
+    # 直接 `getevent | while read` 时 getevent 是管道子进程，本脚本一被杀它就变成孤儿并持续读设备；
+    # 走 FIFO 后能拿到它的 pid，退出/超时时显式收掉。
+    # 设备探测只在首次或 reader 秒退（设备失效）时做，平时 timeout 到期直接复用同一设备重起，
+    # 切换空窗降到毫秒级。
+    while :; do
+        [ -d "$MODULE_PATH" ] || break
+        # 每轮自检锁：锁目录被外部删掉时原地重建，不退出、不断监听
+        if ! ensure_lock; then
+            lock_log "exit(no-lock) pid=$$"
+            break
+        fi
+        if [ -z "$CUR_DEV" ]; then
+            # 把真实设备映射成 $RUN_DIR/ev_<name> 符号链接再交给 getevent 读：
+            # 这样 reader 的 cmdline 带本模块路径，孤儿清理能精确识别、不误伤别的模块
+            CUR_DEV=""
+            for _rd in $(pick_dev); do
+                _rn=$(basename "$_rd")
+                _rl="$RUN_DIR/ev_$_rn"
+                ln -sf "$_rd" "$_rl" 2>/dev/null
+                [ -e "$_rl" ] && CUR_DEV="$CUR_DEV $_rl"
+            done
+            CUR_DEV=$(echo $CUR_DEV)
+            if [ -z "$CUR_DEV" ]; then
+                sleep 10
+                continue
+            fi
+        fi
+        rm -f "$FIFO" 2>/dev/null
+        if ! mkfifo "$FIFO" 2>/dev/null; then
+            sleep 10
+            continue
+        fi
+        chmod 666 "$FIFO" 2>/dev/null
+        started=$(date +%s)
+        # Android 的 getevent 只接受单个设备（用法为 [device]），多设备会直接报错退出。
+        # 所以每个设备各起一个 reader，输出共同写进同一个 FIFO（单行远小于 PIPE_BUF，不会交错）。
+        : > "$GV_PID" 2>/dev/null
+        for _d in $CUR_DEV; do
+            timeout "$READER_TIMEOUT" getevent -l "$_d" >> "$FIFO" 2>/dev/null &
+            echo $! >> "$GV_PID"
+        done
+        while IFS= read -r line; do
+            case "$line" in
+                *KEY_VOLUMEUP*DOWN*)
+                    now=$(date +%s)
+                    # 连按两次（2 秒内）才跳，单按只当普通调音量，避免误触
+                    if [ "$lastup" != 0 ] && [ $((now - lastup)) -le 2 ]; then
+                        lastup=0
+                        save_ts
+                        ENABLED=${PrintX_RepoKey:-true}
+                        URL=${PrintX_RepoURL:-$RepoURL}
+                        if [ -f "$CONF_file" ]; then
+                            . "$CONF_file"
+                            ENABLED=${PrintX_RepoKey:-true}
+                            URL=${PrintX_RepoURL:-$RepoURL}
+                        fi
+                        [ "$ENABLED" = "true" ] || continue
+                        magisk_fg || continue
+                        input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
+                        am start --user 0 -a android.intent.action.VIEW -d "$URL" >/dev/null 2>&1
+                        say "音量上键连按两次：打开作者仓库"
+                        sleep 3
+                    else
+                        lastup=$now
+                        save_ts
+                    fi
+                    ;;
+                *KEY_VOLUMEDOWN*DOWN*)
+                    now=$(date +%s)
+                    # 同样要连按两次：单按只是调小音量，不能顺手把开关关掉
+                    if [ "$lastdn" != 0 ] && [ $((now - lastdn)) -le 2 ]; then
+                        lastdn=0
+                        save_ts
+                        ENABLED=${PrintX_RepoKey:-true}
+                        if [ -f "$CONF_file" ]; then
+                            . "$CONF_file"
+                            ENABLED=${PrintX_RepoKey:-true}
+                        fi
+                        [ "$ENABLED" = "true" ] || continue
+                        magisk_fg || continue
+                        PX_MODULE_PATH="$MODULE_PATH" PX_CONF_DIR="$CONF_DIR" \
+                            sh "$MODULE_PATH/printx.sh" off >/dev/null 2>&1
+                        say "音量下键连按两次：关闭仓库跳转"
+                        sleep 5
+                    else
+                        lastdn=$now
+                        save_ts
+                    fi
+                    ;;
+            esac
+        done < "$FIFO"
+        # 读设备那侧退出（超时/设备消失/被杀）：收尾后决定是复用设备还是重新探测
+        stop_reader
+        rm -f "$FIFO" 2>/dev/null
+        life=$(( $(date +%s) - started ))
+        # 存活太短说明设备失效（而非正常超时），清空后重新探测；否则直接复用，避免 1~2 秒盲区
+        [ "$life" -lt 5 ] && CUR_DEV=""
+    done
+
+    cleanup
+    exit 0
+fi
+# =====================================================================
+# status / on / off / toggle / menu —— 状态与开关（Magisk「操作」按钮入口）
+# 点「操作」= menu：显示运行状态；仓库跳转开启时同时打开作者仓库页。
+# =====================================================================
+case "$CMD" in
+status|on|off|toggle|menu)
+
+    set_repo_key() {
+        val="$1"
+        if [ ! -f "$CONF_file" ]; then
+            echo "配置文件不存在：$CONF_file"
+            return 1
+        fi
+        tmp="$CONF_file.tmp"
+        if grep -q '^PrintX_RepoKey=' "$CONF_file"; then
+            sed "s#^PrintX_RepoKey=.*#PrintX_RepoKey=$val#" "$CONF_file" > "$tmp"
+        else
+            cat "$CONF_file" > "$tmp"
+            echo "PrintX_RepoKey=$val" >> "$tmp"
+        fi
+        mv -f "$tmp" "$CONF_file"
+        echo "仓库跳转已设为：$val"
+    }
+
+    # 注意排除 grep 自身：grep 的命令行里含同样的匹配串，不排除会永远"运行中"
+    listener_running() {
+        ps -A -o pid,args 2>/dev/null | grep "$MODULE_PATH/printx.sh volkey" | grep -v grep | grep -q .
+    }
+
+    start_listener() {
+        if listener_running; then
+            echo "音量键监听：已在运行"
+            return 0
+        fi
+        PX_MODULE_PATH="$MODULE_PATH" PX_CONF_DIR="$CONF_DIR" PX_RUN_DIR="$RUN_DIR" \
+            nohup sh "$MODULE_PATH/printx.sh" volkey >/dev/null 2>&1 &
+        sleep 2
+        if listener_running; then
+            echo "音量键监听：已启动（面具界面内：音量上键双击开仓库，音量下键双击关开关）"
+        else
+            echo "音量键监听：启动失败"
+        fi
+    }
+
+    show_status() {
+        echo "=== 缓存与空目录清理 ==="
+        if [ -f "$SUM_file" ]; then
+            sed -n '1,9p' "$SUM_file"
+        else
+            echo "暂无运行记录"
+        fi
+        echo "---"
+        if [ -d "$TRASH" ]; then
+            sz=$(du -sm "$TRASH" 2>/dev/null | awk '{print $1}')
+            n=$(ls "$TRASH" 2>/dev/null | wc -l)
+            echo "回收站：${n} 批 / ${sz:-0}MB（保留 ${PrintX_TrashDays:-3} 天，上限 ${PrintX_TrashMaxMB:-2048}MB）"
+        else
+            echo "回收站：空"
+        fi
+        if listener_running; then
+            echo "音量键监听：运行中"
+        else
+            echo "音量键监听：未运行"
+        fi
+        if ps -A -o args 2>/dev/null | grep "printx.sh watch" | grep -v grep | grep -q .; then
+            echo "存活看护：运行中"
+        else
+            echo "存活看护：未运行"
+        fi
+        memfree=$(awk '/^MemAvailable:/ {print int($2 / 1024); exit}' /proc/meminfo 2>/dev/null)
+        echo "内存回收：$([ "$PrintX_MemClean" = "true" ] && echo 开启 || echo 关闭)  当前可用 ${memfree:-?}MB（阈值 ${PrintX_MemGateMB}MB）"
+        echo "日志/取证：$([ "$PrintX_LogClean" = "true" ] && echo "开启（保留 ${PrintX_LogKeepDays} 天）" || echo 关闭)  系统垃圾：$([ "$PrintX_JunkClean" = "true" ] && echo "开启（保留 ${PrintX_JunkKeepDays} 天）" || echo 关闭)"
+        echo "仓库跳转：$([ "$PrintX_RepoKey" = "true" ] && echo 开启 || echo 关闭)（面具界面内双击音量+ 打开）  $PrintX_RepoURL"
+    }
+
+    case "$CMD" in
+        on) set_repo_key true; start_listener; exit 0 ;;
+        off) set_repo_key false; exit 0 ;;
+        toggle)
+            if [ "$PrintX_RepoKey" = "true" ]; then set_repo_key false; else set_repo_key true; fi
+            exit 0
+            ;;
+        status) show_status; exit 0 ;;
+    esac
+
+    # menu
+    show_status
+    if [ "$PrintX_RepoKey" = "true" ]; then
+        start_listener
+        input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
+        am start --user 0 -a android.intent.action.VIEW -d "$PrintX_RepoURL" >/dev/null 2>&1 &&
+            echo "---" && echo "已打开作者仓库"
+    else
+        echo "---"
+        echo "仓库跳转已关闭；开启：sh printx.sh on"
+    fi
+    exit 0
+    ;;
+esac
+# =====================================================================
+# 清理主流程
+# =====================================================================
+
+# 未知子命令直接报错：不落到清理流程（打错一个字母就真清理是不可接受的）
+if [ -z "$MODE" ]; then
+    echo "未知命令：$CMD"
+    echo "用法：sh printx.sh <clean|dry|trim|mem|report|check <路径>|trash|restore <批次>|purge <批次|all>|status|on|off|toggle|menu>"
+    exit 2
+fi
 
 if [ "$MODE" = "report" ]; then
     if [ -f "$SUM_file" ]; then cat "$SUM_file"; else echo "暂无摘要"; fi
@@ -286,7 +1100,7 @@ pkg_of_path() {
 
 # 是否属于"缓存"路径
 # 只认真正的缓存目录名（cache / Cache / cache2），
-# 不再用 *.cache / *cache 这种尾部通配——那会把 files/avatarcache 这类
+# 不用 *.cache / *cache 这种尾部通配——那会把 files/avatarcache 这类
 # 应用数据误判成缓存，在 PrintX_AllowAppData=false 时被放行删除。
 is_cache_path() {
     case "$1" in
@@ -317,8 +1131,6 @@ rotate_log() {
     [ "$size" -ge $((PrintX_LogMaxKB * 1024)) ] && mv -f "$LOG_file" "$LOG_file.1" 2>/dev/null
     return 0
 }
-
-say() { echo "$(date +"%Y-%m-%d %H:%M:%S") $1" >> "$LOG_file"; }
 
 # ---------- 磁盘状态 ----------
 df_avail_kb() { df -k /data 2>/dev/null | awk 'NR==2 {print $4}' | tr -dc '0-9'; }
@@ -548,7 +1360,7 @@ delete_path() {
     fi
 }
 
-# ---------- 系统日志/取证 + 系统垃圾（v1.3.7） ----------
+# ---------- 系统日志/取证 + 系统垃圾 ----------
 JUNK_MSG="未执行"
 JUNK_PLANNED=0
 
@@ -620,7 +1432,7 @@ sys_junk_clean() {
     fi
 }
 
-# ---------- 额外缓存/残留清理（v1.3.24） ----------
+# ---------- 额外缓存/残留清理 ----------
 # 这些目标不进回收站：都是系统可重建的缓存或已废弃的安装包，直删省时间省空间。
 # 路径全部写死，不做通配递归，避免误伤。
 EXTRA_MSG="未执行"
@@ -775,14 +1587,13 @@ extra_clean() {
     [ "$EXTRA_SKIP" -gt 0 ] && say "额外清理白名单跳过 ${EXTRA_SKIP} 项"
 }
 
-# ---------- 主流程 ----------
-# 子命令：只读/回收站操作，不进清理流程
+# ---------- 子命令：只读/回收站操作，不进清理流程 ----------
 case "$MODE" in
 check)
     shift
     target="$*"
     if [ -z "$target" ]; then
-        echo "用法：sh PrintX.sh check <路径>"
+        echo "用法：sh printx.sh check <路径>"
         exit 1
     fi
     if [ ! -e "$target" ]; then
@@ -832,15 +1643,15 @@ trash)
         printf '%s\t%s\t%s\n' "$d" "$_n" "${_kb:-0}"
     done
     echo "---"
-    echo "还原：sh PrintX.sh restore <批次>"
-    echo "删除：sh PrintX.sh purge <批次|all>"
+    echo "还原：sh printx.sh restore <批次>"
+    echo "删除：sh printx.sh purge <批次|all>"
     exit 0
     ;;
 restore)
     shift
     batch="$1"
     if [ -z "$batch" ]; then
-        echo "用法：sh PrintX.sh restore <批次>"
+        echo "用法：sh printx.sh restore <批次>"
         exit 1
     fi
     sess="$TRASH/$batch"
@@ -899,7 +1710,7 @@ esac
 rotate_log
 
 # ---------- 执行条件（省电、不打扰） ----------
-# 只在真实清理（MODE=all 且非演练）时判断，dry/trim/mem/子命令不受影响
+# 只在真实清理（MODE=all 且非演练）时判断，dry/trim/mem 不受影响
 if [ "$MODE" = "all" ] && [ "$PrintX_DryRun" != "true" ]; then
     if [ "$PrintX_OnlyCharging" = "true" ]; then
         _bst=$(dumpsys battery 2>/dev/null | awk -F': *' '/ status:/ {print $2; exit}' | tr -dc '0-9')
@@ -974,8 +1785,8 @@ sys_junk_clean
 extra_clean
 
 # idmap 守卫：每小时顺手自愈一次（幂等，正常时只做一次计数）
-if [ "${PrintX_IdmapGuard:-true}" = "true" ] && [ -f "$MODULE_PATH/idmap_guard.sh" ]; then
-    sh "$MODULE_PATH/idmap_guard.sh" --quiet >/dev/null 2>&1
+if [ "$PrintX_IdmapGuard" = "true" ] && [ -f "$MODULE_PATH/printx.sh" ]; then
+    sh "$MODULE_PATH/printx.sh" guard --quiet >/dev/null 2>&1
 fi
 
 trash_purge

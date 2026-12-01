@@ -39,17 +39,26 @@ magisk --install-module 缓存与空目录清理-vX.Y.Z.zip
 
 首次运行会生成默认配置，各开关含义见文件内注释。
 
+## 脚本结构
+
+模块只有一个总脚本 `printx.sh`，全部清理、看护、守卫、音量键监听、菜单逻辑都在里面，按子命令分派。`service.sh`（开机）与 `action.sh`（管理器操作按钮）是 Magisk/KernelSU 强制要求固定文件名的入口，各自只有三行，转发给 `printx.sh service` 与 `printx.sh menu`。
+
 ## 命令
 
 ```sh
-sh PrintX.sh            # 执行一轮清理
-sh PrintX.sh dry        # 演练模式，只记日志不删
-sh PrintX.sh mem        # 仅做内存回收
-sh PrintX.sh report     # 生成最近一次摘要
-sh PrintX.sh purge all  # 清空回收站
-sh action.sh status     # 查看运行状态
-sh action.sh on|off     # 开/关仓库跳转
+sh printx.sh               # 执行一轮清理
+sh printx.sh dry           # 演练模式，只记日志不删
+sh printx.sh trim          # 仅做系统缓存回收
+sh printx.sh mem           # 仅做内存回收
+sh printx.sh report        # 生成最近一次摘要
+sh printx.sh check <路径>  # 判断某个路径会不会被清理
+sh printx.sh trash         # 查看回收站
+sh printx.sh purge all     # 清空回收站
+sh printx.sh status        # 查看运行状态
+sh printx.sh on|off        # 开/关仓库跳转
 ```
+
+未知子命令直接报错退出，不会误触发清理。
 
 ## 注意
 
@@ -64,4 +73,4 @@ Delete&
 
 ## 版本
 
-v1.6.1 / versionCode 55
+v1.7.2 / versionCode 58

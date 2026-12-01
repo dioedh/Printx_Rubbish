@@ -84,13 +84,13 @@ cat > "$CONF_file" <<'EOF'
 # 作者：Delete&
 # 以下选项.开启填入：true，关闭填入：false
 
-# 是否启用空文件夹扫描
+# 是否启用空文件夹扫描（变量名沿用 PrintX_A，改名会让本项失效）
 PrintX_A=true
 
-# 空文件夹扫描目标目录
+# 空文件夹扫描目标目录（变量名沿用 PrintX_B）
 PrintX_B=/data/media/0
 
-# 是否递归扫描子目录
+# 是否递归扫描子目录；false 只扫目标目录第一层（变量名沿用 PrintX_C）
 PrintX_C=false
 
 # 是否启用黑名单清理
@@ -189,7 +189,34 @@ PrintX_IdmapGuard=true
 PrintX_IdmapMin=30
 EOF
 fi
-[ -f "$CONF_file" ] && . "$CONF_file"
+# ---------- 配置加载 ----------
+# 逐行解析 key=value，不做 source。
+# 配置文件在 /data/media/0（用户可写），一旦某行被改坏或被人塞进命令，
+# source 会把它当 sh 语句执行——改坏一个字就刷一屏报错，恶意内容还会以 root 跑。
+load_conf() {
+    _cf="$1"
+    _cfq="$2"
+    [ -f "$_cf" ] || return 0
+    _cfbad=0
+    while IFS= read -r _cf_line || [ -n "$_cf_line" ]; do
+        case "$_cf_line" in
+            ''|\#*) continue ;;
+            PrintX_*=*) ;;
+            *) _cfbad=$((_cfbad + 1)); continue ;;
+        esac
+        _cfk=${_cf_line%%=*}
+        _cfv=${_cf_line#*=}
+        case "$_cfk" in
+            PrintX_[A-Za-z_]*) eval "$_cfk=\$_cfv" ;;
+            *) _cfbad=$((_cfbad + 1)); continue ;;
+        esac
+    done < "$_cf"
+    if [ "$_cfbad" -gt 0 ] && [ "$_cfq" != "quiet" ]; then
+        echo "配置有 $_cfbad 行格式不对已忽略（只认 PrintX_xxx=值）"
+    fi
+    return 0
+}
+load_conf "$CONF_file"
 
 PrintX_A=${PrintX_A:-true}
 PrintX_B=${PrintX_B:-/data/media/0}
@@ -284,6 +311,14 @@ if [ "$CMD" = "service" ]; then
         rm -rf "$SVC_LOCK" 2>/dev/null
         _i=$((_i + 1))
     done
+
+    # 20 次（约 20 秒）还没拿到锁：多半是上一次引导卡住了。
+    # 这里不退出——引导不跑，crond 和看护都起不来，比多起一份更糟。
+    # 只留痕，事后能从这个日志看出曾经并发过。
+    if [ "$SVC_OWNER" != "1" ]; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') 引导锁等待超时，继续执行（可能与其他引导并发）" \
+            >> "$MODULE_PATH/service-warn.log" 2>/dev/null
+    fi
 
     # 找可用的 crond：只接受绝对路径且可执行的真二进制
     # 开机环境 PATH 里可能有裸名 crond（command -v 只返回 "crond"），它在 nohup 下不可执行，
@@ -853,7 +888,7 @@ if [ "$CMD" = "volkey" ]; then
                         ENABLED=${PrintX_RepoKey:-true}
                         URL=${PrintX_RepoURL:-$RepoURL}
                         if [ -f "$CONF_file" ]; then
-                            . "$CONF_file"
+                            load_conf "$CONF_file" quiet
                             ENABLED=${PrintX_RepoKey:-true}
                             URL=${PrintX_RepoURL:-$RepoURL}
                         fi
@@ -876,7 +911,7 @@ if [ "$CMD" = "volkey" ]; then
                         save_ts
                         ENABLED=${PrintX_RepoKey:-true}
                         if [ -f "$CONF_file" ]; then
-                            . "$CONF_file"
+                            load_conf "$CONF_file" quiet
                             ENABLED=${PrintX_RepoKey:-true}
                         fi
                         [ "$ENABLED" = "true" ] || continue
@@ -1011,6 +1046,35 @@ if [ -z "$MODE" ]; then
     echo "未知命令：$CMD"
     echo "用法：sh printx.sh <clean|dry|trim|mem|report|check <路径>|trash|restore <批次>|purge <批次|all>|status|on|off|toggle|menu>"
     exit 2
+fi
+
+# ---------- 清理互斥锁 ----------
+# cron 整点触发时用户可能同时在 WebUI 点「立即清理」。两个进程同时遍历、
+# 同时 mv 同一批文件，失败的那个会以为回收站写坏了，白跑一轮还丢批次记录。
+# dry 也加锁：dry 会写日志、写摘要、清理回收站过期批次（现在改成只报告），
+# 与 clean 并发时摘要会互相覆盖。
+CLEAN_LOCK="$RUN_DIR/clean.lock"
+CLEAN_OWNER=0
+release_clean_lock() { [ "$CLEAN_OWNER" = "1" ] && rm -rf "$CLEAN_LOCK" 2>/dev/null; }
+trap release_clean_lock EXIT
+if mkdir "$CLEAN_LOCK" 2>/dev/null; then
+    echo $$ > "$CLEAN_LOCK/pid" 2>/dev/null
+    CLEAN_OWNER=1
+else
+    _ch=$(cat "$CLEAN_LOCK/pid" 2>/dev/null)
+    if [ -n "$_ch" ] && [ -d "/proc/$_ch" ]; then
+        echo "另一轮清理正在运行（pid $_ch），本轮跳过"
+        exit 0
+    fi
+    # 持有者已不在（被 kill -9 / 断电）：接手
+    rm -rf "$CLEAN_LOCK" 2>/dev/null
+    if mkdir "$CLEAN_LOCK" 2>/dev/null; then
+        echo $$ > "$CLEAN_LOCK/pid" 2>/dev/null
+        CLEAN_OWNER=1
+    else
+        echo "清理锁建立失败，本轮跳过"
+        exit 0
+    fi
 fi
 
 if [ "$MODE" = "report" ]; then
@@ -1273,6 +1337,20 @@ trash_purge() {
     [ -d "$TRASH" ] || return 0
     now=$(date +%s)
     expire=$((PrintX_TrashDays * 86400))
+
+    # 演练模式只报告不删。回收站里是用户还能还原的东西，
+    # 「演练（不删除）」就必须连回收站的过期清理一起停掉，
+    # 否则点一次演练就把过期批次真删了，与按钮承诺相反。
+    if [ "$PrintX_DryRun" = "true" ]; then
+        for d in $(ls "$TRASH" 2>/dev/null | sort -n); do
+            p="$TRASH/$d"
+            [ -d "$p" ] || continue
+            age=$((now - d))
+            [ "$age" -lt 0 ] && continue
+            [ "$age" -ge "$expire" ] && say "演练-将真删过期批次 $d（未执行）"
+        done
+        return 0
+    fi
     for d in $(ls "$TRASH" 2>/dev/null | sort -n); do
         p="$TRASH/$d"
         [ -d "$p" ] || continue
@@ -1354,9 +1432,18 @@ delete_path() {
         return 0
     fi
 
-    if rm -rf "$p" 2>/dev/null; then
-        if [ "$kind" = "文件夹" ]; then DIR=$((DIR + 1)); else FILE=$((FILE + 1)); fi
-        say "删除${kind} $p"
+    # 回收站写入失败要分两种情况，不能一律硬删：
+    #   - 用户主动把回收站关了：本来就该直删，日志写明"回收站已关闭"
+    #   - 开着回收站却失败（磁盘满、FUSE 异常、并发时被另一轮抢走）：
+    #     这时硬删等于骗人——用户以为还能还原，文件其实已经没了。一律跳过留痕。
+    if [ "$PrintX_Trash" != "true" ]; then
+        if rm -rf "$p" 2>/dev/null; then
+            if [ "$kind" = "文件夹" ]; then DIR=$((DIR + 1)); else FILE=$((FILE + 1)); fi
+            say "删除${kind} $p（回收站已关闭）"
+        fi
+    else
+        say "已跳过(回收站写入失败): $p"
+        SKIPPED=$((SKIPPED + 1))
     fi
 }
 

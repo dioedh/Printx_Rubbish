@@ -218,6 +218,37 @@ load_conf() {
 }
 load_conf "$CONF_file"
 
+# 升级后配置缺项补齐：只把缺失的键追加到文件末尾，已有的值一律不动；演练模式不写文件
+ensure_conf_keys() {
+    [ -f "$CONF_file" ] || return 0
+    [ -w "$CONF_file" ] || return 0
+    [ "$PrintX_DryRun" = "true" ] && return 0
+    _nk=0
+    _nbuf=""
+    for _k in PrintX_A PrintX_B PrintX_C PrintX_Blacklist_check PrintX_DryRun \
+        PrintX_SkipRunning PrintX_AllowAppData PrintX_LogMaxKB PrintX_PmTrim PrintX_PmTrimMB \
+        PrintX_MemClean PrintX_MemGateMB PrintX_DropCaches PrintX_KillBg PrintX_SpaceGatePct \
+        PrintX_Trash PrintX_TrashDays PrintX_TrashMaxMB PrintX_Summary PrintX_LogClean \
+        PrintX_LogKeepDays PrintX_JunkClean PrintX_JunkKeepDays PrintX_Schedule \
+        PrintX_OnlyCharging PrintX_OnlyIdleScreen PrintX_OtaClean PrintX_SysCacheClean \
+        PrintX_WebViewClean PrintX_AppDataCacheClean PrintX_AppDataCacheDays PrintX_TmpClean \
+        PrintX_TmpKeepDays PrintX_IdmapGuard PrintX_IdmapMin PrintX_RepoKey PrintX_RepoURL; do
+        grep -q "^$_k=" "$CONF_file" 2>/dev/null && continue
+        eval "_kv=\$$_k"
+        [ -n "$_kv" ] || continue
+        _nbuf="$_nbuf$_k=$_kv
+"
+        _nk=$((_nk + 1))
+    done
+    [ "$_nk" -eq 0 ] && return 0
+    {
+        printf '\n# ---- 升级时自动补充的新增配置项（%s）----\n' "$(date +%F 2>/dev/null)"
+        printf '%s' "$_nbuf"
+    } >> "$CONF_file" 2>/dev/null
+    echo "配置文件已补充 $_nk 个新增配置项"
+    return 0
+}
+
 PrintX_A=${PrintX_A:-true}
 PrintX_B=${PrintX_B:-/data/media/0}
 PrintX_C=${PrintX_C:-false}
@@ -276,6 +307,12 @@ case "$CMD" in
     dry)        PrintX_DryRun=true; MODE="all" ;;
     trim|mem|report|check|trash|restore|purge) MODE="$CMD" ;;
     *)          MODE="" ;;
+esac
+
+# 后台常驻模式（service/watch/guard/volkey）不触碰配置文件
+case "$CMD" in
+    service|watch|guard|volkey) ;;
+    *) ensure_conf_keys ;;
 esac
 # =====================================================================
 # service —— 开机引导（由模块根目录 service.sh 调用）
@@ -984,9 +1021,12 @@ status|on|off|toggle|menu)
 
     show_status() {
         echo "=== 缓存与空目录清理 ==="
+        echo "当前配置：$([ "$PrintX_DryRun" = "true" ] && echo 演练模式 || echo 正式模式)  调度：${PrintX_Schedule}  回收站：$([ "$PrintX_Trash" = "true" ] && echo 开启 || echo 关闭)"
         if [ -f "$SUM_file" ]; then
+            echo "--- 上次运行 ---"
             sed -n '1,9p' "$SUM_file"
         else
+            echo "--- 上次运行 ---"
             echo "暂无运行记录"
         fi
         echo "---"

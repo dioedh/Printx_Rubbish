@@ -63,7 +63,7 @@
     <div class="item"><span>回收站大小</span><b id="trashmb">—</b></div>
   </div>
 
-  <div class="sec">最近一次清理</div>
+  <div class="sec">上次运行结果</div>
   <div class="last" id="last">—</div>
 
   <div class="sec">操作</div>
@@ -156,7 +156,7 @@ let curRepo = '';
 function applyStatus(out) {
   const o = kv(out);
   if (!o.VER && !o.CROND) return false;
-  document.getElementById('ver').textContent = (o.VER || '?') + '  (code ' + (o.CODE || '?') + ')';
+  document.getElementById('ver').textContent = (o.VER || '?') + '  (code ' + (o.CODE || '?') + ')  ·  ' + (o.DRY === 'true' ? '演练模式' : '正式模式');
   setB('crond', (o.CROND || '0') !== '0' ? '运行中' : '未运行', (o.CROND || '0') !== '0' ? 'ok' : 'bad');
   setB('watch', (o.WATCH || '0') !== '0' ? '运行中' : '未运行', (o.WATCH || '0') !== '0' ? 'ok' : 'bad');
   setB('idmap', (o.IDMAP || '0') + ' 个', parseInt(o.IDMAP || '0') >= 30 ? 'ok' : 'bad');

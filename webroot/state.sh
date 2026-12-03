@@ -12,8 +12,9 @@ crond=$(ps -A -o args 2>/dev/null | grep "crond -c $MOD/cron.d" | grep -v grep |
 watch=$(ps -A -o args 2>/dev/null | grep "printx.sh watch" | grep -v grep | wc -l | tr -d ' ')
 idmap=$(ls -1 /data/resource-cache 2>/dev/null | grep -c 'idmap$')
 repo=$(grep -m1 '^PrintX_RepoKey=' "$CONF/配置文件.conf" 2>/dev/null | sed 's/^[^=]*=//')
+dry=$(grep -m1 '^PrintX_DryRun=' "$CONF/配置文件.conf" 2>/dev/null | sed 's/^[^=]*=//')
 trashn=$(ls "$CONF/.trash" 2>/dev/null | wc -l | tr -d ' ')
 trashmb=$(du -sm "$CONF/.trash" 2>/dev/null | awk '{print $1}')
 last=$(head -c 600 "$CONF/最近一次.txt" 2>/dev/null | tr '\n' '|')
 
-echo "VER=$ver|CODE=$code|CROND=$crond|WATCH=$watch|IDMAP=$idmap|REPO=${repo:-未设置}|TRASHN=$trashn|TRASHMB=${trashmb:-0}|LAST=$last"
+echo "VER=$ver|CODE=$code|DRY=${dry:-false}|CROND=$crond|WATCH=$watch|IDMAP=$idmap|REPO=${repo:-未设置}|TRASHN=$trashn|TRASHMB=${trashmb:-0}|LAST=$last"

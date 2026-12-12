@@ -2,7 +2,7 @@
 # 卸载时停掉本模块的 crond
 # 作者：Delete&
 
-MODULE_PATH="${MODULE_PATH:-/data/adb/modules/Printx_Rubbish}"
+MODULE_PATH="${MODULE_PATH:-/data/adb/modules/printx_rubbish}"
 
 # 合并成单一 printx.sh 后，常驻进程是 printx.sh volkey（音量键监听）与
 # printx.sh watch（看护）。看护会周期性重拉 crond，必须先杀看护再杀 crond，

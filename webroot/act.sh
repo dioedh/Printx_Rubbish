@@ -3,7 +3,7 @@
 # 输出：<状态KV，| 分隔>@@LOG@@<日志尾部，行间 | 分隔>
 # 作者：Delete&
 export PATH="/system/bin:/system/xbin:/system/sbin:/sbin:/data/adb/magisk:/data/adb/magisk/busybox:$PATH"
-MOD=/data/adb/modules/Printx_Rubbish
+MOD=/data/adb/modules/printx_rubbish
 CONF=/data/media/0/Android/PrintX/清理垃圾
 
 case "$1" in

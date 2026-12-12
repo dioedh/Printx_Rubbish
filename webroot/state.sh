@@ -3,7 +3,7 @@
 # 说明：KsuWebUI 的 exec() 只保留最后一行输出，故整份状态必须压成一行。
 # 作者：Delete&
 export PATH="/system/bin:/system/xbin:/system/sbin:/sbin:/data/adb/magisk:/data/adb/magisk/busybox:$PATH"
-MOD=/data/adb/modules/Printx_Rubbish
+MOD=/data/adb/modules/printx_rubbish
 CONF=/data/media/0/Android/PrintX/清理垃圾
 
 ver=$(sed -n 's/^version=//p' "$MOD/module.prop" 2>/dev/null | head -1)

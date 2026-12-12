@@ -42,13 +42,13 @@ if [ -z "$MODULE_PATH" ]; then
 fi
 if [ -z "$MODULE_PATH" ]; then
     for _base in /data/adb/modules /data/adb/ksu/modules /data/adb/ap/modules; do
-        if [ -d "$_base/Printx_Rubbish" ]; then
-            MODULE_PATH="$_base/Printx_Rubbish"
+        if [ -d "$_base/printx_rubbish" ]; then
+            MODULE_PATH="$_base/printx_rubbish"
             break
         fi
     done
 fi
-[ -z "$MODULE_PATH" ] && MODULE_PATH="/data/adb/modules/Printx_Rubbish"
+[ -z "$MODULE_PATH" ] && MODULE_PATH="/data/adb/modules/printx_rubbish"
 
 CONF_DIR="${PX_CONF_DIR:-/data/media/0/Android/PrintX/清理垃圾}"
 CONF_file="$CONF_DIR/配置文件.conf"

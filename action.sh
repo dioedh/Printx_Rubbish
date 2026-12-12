@@ -5,5 +5,5 @@
 # 作者：Delete&
 
 DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
-[ -n "$DIR" ] || DIR=/data/adb/modules/Printx_Rubbish
+[ -n "$DIR" ] || DIR=/data/adb/modules/printx_rubbish
 exec sh "$DIR/printx.sh" menu

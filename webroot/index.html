@@ -2,13 +2,13 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>缓存与空目录清理</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
-    margin: 0; min-height: 100vh; padding: 18px 14px 28px;
+    margin: 0; min-height: 100dvh; padding: calc(18px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
     font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
     background: #0d1117; color: #e6edf3;
   }
@@ -81,7 +81,7 @@
 </div>
 
 <script>
-const MOD = '/data/adb/modules/Printx_Rubbish';
+const MOD = '/data/adb/modules/printx_rubbish';
 const SH = '/system/bin/sh';
 // KsuWebUI 的 exec 环境 PATH 可能为空，执行前显式补全并走绝对路径 sh
 const PRE = 'export PATH=/system/bin:/system/xbin:/system/sbin:/sbin:/data/adb/magisk:/data/adb/magisk/busybox:$PATH; ';

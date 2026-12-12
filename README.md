@@ -1,4 +1,4 @@
-# 缓存与空目录清理（Printx_Rubbish）
+# 缓存与空目录清理（printx_rubbish）
 
 Magisk 模块：定时清理缓存、日志与空目录，清理系统垃圾，低内存时回收内核缓存。带 KSU WebUI 可视化入口。
 

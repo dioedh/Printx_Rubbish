@@ -8,5 +8,9 @@ if [ ! -f /data/adb/magisk/util_functions.sh ]; then
   exit 1
 fi
 . /data/adb/magisk/util_functions.sh
+if [ -n "$MAGISK_VER_CODE" ] && [ "$MAGISK_VER_CODE" -lt 20400 ] 2>/dev/null; then
+  echo "! Magisk 版本过低：$MAGISK_VER（需要 20400 及以上）"
+  exit 1
+fi
 install_module
 exit 0

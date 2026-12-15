@@ -1,0 +1,1 @@
+0 */12 * * * /system/bin/sh /data/adb/modules/printx_rubbish/printx.sh clean

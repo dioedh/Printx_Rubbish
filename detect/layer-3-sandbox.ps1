@@ -39,9 +39,6 @@ PrintX_MemGateMB=1024
 PrintX_DropCaches=false
 PrintX_KillBg=false
 PrintX_SpaceGatePct=0
-PrintX_Trash=true
-PrintX_TrashDays=3
-PrintX_TrashMaxMB=2048
 PrintX_Summary=true
 PrintX_LogClean=false
 PrintX_LogKeepDays=3
@@ -54,7 +51,6 @@ PrintX_OtaClean=false
 PrintX_SysCacheClean=false
 PrintX_WebViewClean=false
 PrintX_AppDataCacheClean=false
-PrintX_AppDataCacheDays=30
 PrintX_TmpClean=false
 PrintX_TmpKeepDays=7
 PrintX_IdmapGuard=false
@@ -132,7 +128,6 @@ echo "@@D09MSG@@$(printf '%s' "$OUTG" | tr '\n' '~')"
 [ -f "$PD/fake.db" ]  && echo "@@D09DB@@1"   || echo "@@D09DB@@0"
 [ -f "$PD/cap.png" ]  && echo "@@D09PNG@@1"  || echo "@@D09PNG@@0"
 [ -f "$PD/keep.txt" ] && echo "@@D09KEEP@@1" || echo "@@D09KEEP@@0"
-echo "@@D09TRASH@@$(ls -1 "$PC/.trash" 2>/dev/null | wc -l)"
 
 # D10 扫描根隔离：系统取证只在 PX_SYS_ROOT 内清，真机 /data/tombstones 必须零改动；
 # 空壳目录只在 MEDIA_ROOT 内清（两者过去都写死绝对根，沙箱里验不到，也真删过真机数据）
@@ -167,7 +162,7 @@ if ((Pick 'END') -ne '1') {
     return
 }
 
-# D01 status 输出的是人类可读状态（回收站/监听/内存等），不含 VER=；判 rc 与内容非空
+# D01 status 输出的是人类可读状态（调度/清理/内存等），不含 VER=；判 rc 与内容非空
 $rc1 = Pick 'D01RC'
 $o1  = (Pick 'D01OUT') -replace '~', ' / '
 Add-R -Layer $L -Id 'D01' -Name 'status 子命令可执行且出状态' -Ok ($rc1 -eq '0' -and $o1.Length -gt 8) -Detail "rc=$rc1 | $o1"
@@ -209,16 +204,14 @@ $rc8 = Pick 'D08RC'; $sec8 = Pick 'D08SEC'
 Add-R -Layer $L -Id 'D08' -Name '陈旧锁可接管（死 PID 不卡死）' -Ok ($rc8 -eq '0' -and [int]$sec8 -le 120) `
     -Detail "rc=$rc8 耗时=${sec8}s"
 
-# D09 三类调试残留必须被清走（进回收站），无关普通文件必须留下
-# 回收站按批次建目录，一次清理只产生 1 个批次条目，所以判据是「至少 1 批」，
-# 三类文件全部消失才是主判据。
+# D09 三类调试残留必须被清走（直删），无关普通文件必须留下。
+# 主判据是三类文件全部消失、普通文件仍在；回收站已下线，不再判批次。
 $rc9 = Pick 'D09RC'
-$xml9 = Pick 'D09XML'; $db9 = Pick 'D09DB'; $png9 = Pick 'D09PNG'; $keep9 = Pick 'D09KEEP'; $tr9 = Pick 'D09TRASH'
+$xml9 = Pick 'D09XML'; $db9 = Pick 'D09DB'; $png9 = Pick 'D09PNG'; $keep9 = Pick 'D09KEEP'
 $msg9 = (Pick 'D09MSG') -replace '~', ' / '
-$trNum = if ($tr9 -match '^\d+$') { [int]$tr9 } else { 0 }
-Add-R -Layer $L -Id 'D09' -Name '根目录调试残留按内容判定并进回收站' `
-    -Ok ($rc9 -eq '0' -and $xml9 -eq '0' -and $db9 -eq '0' -and $png9 -eq '0' -and $keep9 -eq '1' -and $trNum -ge 1) `
-    -Detail "rc=$rc9 残留XML=$xml9 残留DB=$db9 残留PNG=$png9 普通文件在=$keep9 回收站批次=$tr9 | $msg9"
+Add-R -Layer $L -Id 'D09' -Name '根目录调试残留按内容判定并直删' `
+    -Ok ($rc9 -eq '0' -and $xml9 -eq '0' -and $db9 -eq '0' -and $png9 -eq '0' -and $keep9 -eq '1') `
+    -Detail "rc=$rc9 残留XML=$xml9 残留DB=$db9 残留PNG=$png9 普通文件在=$keep9 | $msg9"
 # D10 沙箱根隔离：沙箱内被清、真机计数不变
 $rc10 = Pick 'D10RC'; $anr10 = Pick 'D10ANR'; $hl10 = Pick 'D10HOLLOW'; $tm10 = Pick 'D10TOMB'
 $tmOk = ($tm10 -match '^(\d+)->\1$')

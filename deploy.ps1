@@ -31,7 +31,7 @@ cd "`$MOD" || exit 1
 /data/adb/magisk/busybox unzip -o /data/local/tmp/pxmod.zip >/dev/null 2>&1 || { echo UNZIP_FAIL; exit 2; }
 find "`$MOD" -type d -exec chmod 755 {} \;
 find "`$MOD" -type f -exec chmod 644 {} \;
-for f in printx.sh service.sh action.sh customize.sh uninstall.sh verify.sh META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script; do chmod 755 "`$MOD/`$f" 2>/dev/null; done
+for f in printx.sh service.sh customize.sh uninstall.sh verify.sh META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script; do chmod 755 "`$MOD/`$f" 2>/dev/null; done
 mkdir -p "/data/media/0/Android/PrintX/清理垃圾"
 chmod 755 /data/media/0/Android/PrintX "/data/media/0/Android/PrintX/清理垃圾" 2>/dev/null
 sh "`$MOD/service.sh"

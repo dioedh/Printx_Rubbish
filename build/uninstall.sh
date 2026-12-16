@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 卸载时停掉本模块的全部常驻进程（反向看门狗 / 看护 / 按键监听 / 采样 / crond）
+# 卸载时停掉本模块的全部常驻进程（反向看门狗 / 看护 / 采样 / crond）
 # 作者：Delete&
 
 MODULE_PATH="${MODULE_PATH:-/data/adb/modules/printx_rubbish}"

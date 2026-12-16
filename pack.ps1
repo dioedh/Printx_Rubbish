@@ -40,7 +40,8 @@ $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
 $execNames = @('update-binary', 'updater-script')
 Get-ChildItem -LiteralPath $src -Recurse -File | Where-Object {
     $rel = $_.FullName.Substring($src.Length + 1) -replace '\\', '/'
-    $rel -notmatch '^(tools|run|dist)/' -and $_.Extension -ne '.md'
+    $rel -notmatch '^(tools|run|dist)/' -and $_.Extension -ne '.md' `
+    -and $rel -ne '.upload-baseline' -and $rel -notmatch '^\.git' -and $_.Extension -ne '.tmp'
 } | ForEach-Object {
     $rel = $_.FullName.Substring($src.Length + 1) -replace '\\', '/'
     $e = $zip.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)

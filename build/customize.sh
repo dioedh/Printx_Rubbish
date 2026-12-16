@@ -19,14 +19,10 @@ fi
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/printx.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
-set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/customize.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/verify.sh" 0 0 0755
 set_perm_recursive "$MODPATH/cron.d" 0 0 0755 0644
-
-# 旧版本带过 webroot/ 页面与音量键监听：升级时清掉，避免旧文件继续被访问
-rm -rf "$MODPATH/webroot" 2>/dev/null
 
 # v1.8.9 之前运行期数据放在固定名 /data/adb/PrintX，不符合骨架 R08
 # （运行期产物只许占 /data/adb/<id>/，且 verify.ps1 按该路径找打点）。
@@ -47,6 +43,29 @@ chmod 755 /data/media/0/Android/PrintX "$_CONFDIR" 2>/dev/null
 # 只在"文件不存在"时跑的话，老用户升级上来配置文件已存在，14 个守护键永远补不进去，
 # 验收会一直报"配置键低于源码默认值"。
 sh "$MODPATH/printx.sh" status >/dev/null 2>&1
+
+# 本次改版：外部大缓存默认由关闭改为开启。模块无 UI，老配置里遗留的 false 是旧包默认
+# 写入、并非用户手动设置，这里一次性翻回新默认 true；已是 true 或未写则不动。
+_CF="$_CONFDIR/配置文件.conf"
+if [ -f "$_CF" ] && grep -q "^PrintX_AppDataCacheClean=false" "$_CF" 2>/dev/null; then
+    sed -i 's/^PrintX_AppDataCacheClean=false/PrintX_AppDataCacheClean=true/' "$_CF" 2>/dev/null
+    ui_print "- 外部大缓存开关已按新默认开启"
+fi
+
+# 本次改版：/data/local/tmp 超期清理由关闭改为开启。同样属旧包默认写入的 false，
+# 一次性翻回 true；用户显式写过 false 也一并翻正——模块无 UI，false 只可能来自旧默认。
+if [ -f "$_CF" ] && grep -q "^PrintX_TmpClean=false" "$_CF" 2>/dev/null; then
+    sed -i 's/^PrintX_TmpClean=false/PrintX_TmpClean=true/' "$_CF" 2>/dev/null
+    ui_print "- /data/local/tmp 超期清理已按新默认开启"
+fi
+
+# 回收站下线 + 外部缓存去天数：清掉老配置里已废弃的键，避免残留键干扰配置键闭环。
+for _k in PrintX_Trash PrintX_TrashDays PrintX_TrashMaxMB PrintX_AppDataCacheDays; do
+    grep -q "^$_k=" "$_CF" 2>/dev/null && sed -i "/^$_k=/d" "$_CF" 2>/dev/null
+done
+
+# 回收站已下线：清掉旧包遗留的 .trash 目录（历史可还原项，不再保留）
+rm -rf "$_CONFDIR/.trash" 2>/dev/null
 
 # 进程守护已并入本模块：旧的独立 ProcGuard 模块整目录移除。
 # 先把旧配置里 14 个调参接续到本模块配置（只补缺失键，不覆盖已有值），再删目录——

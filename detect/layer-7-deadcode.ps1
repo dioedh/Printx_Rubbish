@@ -120,21 +120,13 @@ Add-R -Layer $L -Id 'T07' -Name '函数体内无自调用（无隐式递归）' 
     -Detail $(if ($selfCall.Count) { $selfCall -join ', ' } else { '0' })
 
 # ---------- T08 已删功能残留字样 ----------
-$banWords = @('RepoKey', 'RepoURL', 'repo_key', 'getevent', 'read_key', 'state\.sh', 'lastlog', 'index\.html', 'am start', 'listener')
-$migWords = @(
-    @{ Word = 'volkey'; Allow = @('printx.sh', 'uninstall.sh') },
-    @{ Word = 'webroot'; Allow = @('customize.sh') },
-    @{ Word = 'menu'; Allow = @('printx.sh') }
-)
+$banWords = @('RepoKey', 'RepoURL', 'repo_key', 'getevent', 'read_key', 'state\.sh', 'lastlog', 'index\.html', 'am start', 'listener', 'volkey', 'webroot', '\bmenu\b')
 $staleHit = @()
 foreach ($f in $shFiles) {
     $ln = 0
     foreach ($line in ($texts[$f.Name] -split "`n")) {
         $ln++
         foreach ($w in $banWords) { if ($line -match $w) { $staleHit += "$($f.Name):$ln [禁用词 $w] $($line.Trim())" } }
-        foreach ($m in $migWords) {
-            if ($line -match $m.Word -and ($m.Allow -notcontains $f.Name)) { $staleHit += "$($f.Name):$ln [$($m.Word) 不在允许文件] $($line.Trim())" }
-        }
     }
 }
 Add-R -Layer $L -Id 'T08' -Name '无已删功能的残留字样' -Ok ($staleHit.Count -eq 0) `
@@ -152,7 +144,7 @@ Add-R -Layer $L -Id 'T09' -Name '无空函数体' -Ok ($emptyFn.Count -eq 0) `
     -Detail $(if ($emptyFn.Count) { $emptyFn -join ', ' } else { '0' })
 
 # ---------- T10 脚本都是已知入口 ----------
-$known = @('printx.sh', 'service.sh', 'action.sh', 'verify.sh', 'customize.sh', 'uninstall.sh')
+$known = @('printx.sh', 'service.sh', 'verify.sh', 'customize.sh', 'uninstall.sh')
 $unknown = @($shFiles.Name | Where-Object { $known -notcontains $_ })
 Add-R -Layer $L -Id 'T10' -Name '脚本文件都是已知入口' -Ok ($unknown.Count -eq 0) `
     -Detail ("脚本 $($shFiles.Count) 个；未知=" + $(if ($unknown.Count) { $unknown -join ', ' } else { '0' }))

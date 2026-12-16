@@ -1,6 +1,6 @@
 id=printx_rubbish
 name=清理守护
-version=v1.9.6
-versionCode=82
+version=v2.0.5
+versionCode=91
 author=Delete&
-description=定时清理缓存、日志与空目录；应用数据默认受保护，删除先进回收站；低内存时回收内核缓存；清空壳目录与孤儿数据、扫 SDK 与调试残留；常驻只读采样 /proc，按类别分级处置高占用进程，前台应用豁免
+description=定时清理缓存、日志、空目录、回收站与应用内媒体缓存；外部与内部大包 cache 按体积门槛直删，应用数据受保护；缓存与残留命中即删；回收内核缓存；清空壳/孤儿目录与 SDK、调试残留；常驻只读采样 /proc，分级处置高占用进程，前台豁免

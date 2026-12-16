@@ -31,10 +31,12 @@ else {
         $za.Dispose()
 
         # 与源对比（文件集合）。按骨架打包规则：tools\ / run\ / dist\ 与 *.md 不进包，
-        # build-info.txt 是构建产物，只允许包内有。
+        # build-info.txt 是构建产物，只允许包内有；.upload-baseline/.git*/.tmp 为开发侧文件，同样不进包。
         $srcFiles = Get-ChildItem -LiteralPath $Global:PX_Src -Recurse -File |
             Where-Object { $_.FullName.Substring($Global:PX_Src.Length + 1) -notmatch '^(tools|run|dist)[\\/]' } |
             Where-Object { $_.Extension -ne '.md' } |
+            Where-Object { $_.FullName.Substring($Global:PX_Src.Length + 1) -replace '\\', '/' -ne '.upload-baseline' } |
+            Where-Object { $_.Extension -ne '.tmp' -and $_.Name -notlike '.git*' } |
             ForEach-Object { $_.FullName.Substring($Global:PX_Src.Length + 1) -replace '\\', '/' }
         $zipFiles = @($entries | Where-Object { $_.Name -notlike '*/' } | ForEach-Object { $_.Name })
         $zipFiles = @($zipFiles | Where-Object { $_ -ne 'build-info.txt' })
@@ -104,7 +106,7 @@ if (-not $Global:HasDevice) {
 else {
     $permScript = @'
 MOD=/data/adb/modules/Printx_Rubbish
-for f in printx.sh service.sh action.sh uninstall.sh verify.sh customize.sh; do
+for f in printx.sh service.sh uninstall.sh verify.sh customize.sh; do
   [ -f "$MOD/$f" ] && echo "@@P@@$f $(stat -c '%a' "$MOD/$f" 2>/dev/null)"
 done
 echo "@@MU@@$([ -d /data/adb/modules_update/Printx_Rubbish ] && stat -c '%a' /data/adb/modules_update/Printx_Rubbish/printx.sh 2>/dev/null)"
@@ -140,12 +142,12 @@ if ($null -eq $un) {
 }
 else {
     $killWatch = $un -match 'printx\.sh watch'
-    $killVolk  = $un -match 'printx\.sh volkey'
+    $killPg    = $un -match 'printx\.sh pg '
     $killCrond = $un -match 'crond -c'
     $childKill = $un -match 'ppid'
     Add-R -Layer $L -Id 'L05' -Name '卸载时先杀看护再杀 crond' `
-        -Ok ($killWatch -and $killVolk -and $killCrond -and $childKill) `
-        -Detail "watch=$killWatch volkey=$killVolk crond=$killCrond 子进程清理=$childKill（顺序错会把 crond 重新拉起）"
+        -Ok ($killWatch -and $killPg -and $killCrond -and $childKill) `
+        -Detail "watch=$killWatch pg=$killPg crond=$killCrond 子进程清理=$childKill（顺序错会把 crond 重新拉起）"
 }
 
 # ---------- L06 卸载残留路径 ----------

@@ -9,11 +9,7 @@
 #   mem               仅内存回收
 #   report            输出最近一次摘要
 #   check <路径>      判断某个路径会不会被清理
-#   trash             列出回收站批次
-#   restore <批次>    还原某批次
-#   purge <批次|all>  真删批次 / 清空回收站
 #   status            运行状态（命令行看）
-#   action            Magisk「操作」按钮入口：跑一轮清理后回显结果
 #   service           开机引导（根目录 service.sh 调用）
 #   watch             crond 存活看护（常驻）
 #   guard [--quiet]   idmap 守卫（幂等单次）
@@ -23,7 +19,7 @@
 #   2. 目标应用进程存活时跳过该条目（避免删除正在使用的文件导致崩溃）。
 #   3. 白名单按前缀匹配（父目录条目可保护其下所有子路径）。
 #   4. 核心系统目录硬保护，任何配置都无法越权删除。
-#   5. 删除先进回收站，到期或超配额才真删，误删可回滚。
+#   5. 命中项一律当场直删，不进回收站：缓存/残留均可重建，当场释放空间，不占用回滚配额。
 #   6. 可按剩余空间触发：空间充足时跳过目录清理，只做系统级缓存回收。
 #   7. 内存回收走真实内核路径（drop_caches 等），不做"先吃满再释放"的表演式清理。
 
@@ -55,7 +51,7 @@ fi
 #   SYS_ROOT   — 系统取证与缓存目录（/data/anr、/data/tombstones、/data/system/…）
 # 测试与沙箱用 PX_MEDIA_ROOT / PX_SYS_ROOT 指到临时目录，整套行为跟着走。
 # 已出过事故：扫描根写死时，沙箱跑一轮把真机 /data/tombstones 的两个 tombstone
-# 搬进了临时回收站，而检测套件根本覆盖不到这些路径。
+# 直接清掉，而检测套件根本覆盖不到这些路径。
 MEDIA_ROOT="${PX_MEDIA_ROOT:-/data/media/0}"
 SYS_ROOT="${PX_SYS_ROOT:-}"
 
@@ -67,7 +63,6 @@ LOG_file="$CONF_DIR/Clear.log"
 TIMES_file="$CONF_DIR/Times"
 SUM_file="$CONF_DIR/最近一次.txt"
 GUARD_LOG="$CONF_DIR/IdmapGuard.log"
-TRASH="$CONF_DIR/.trash"
 
 # 运行时文件（锁/FIFO/pid/打点）不放 sdcard：FUSE 上被 MediaProvider 或清理流程删过，
 # 真机上出现过锁目录莫名消失。默认落 /data/adb/printx_rubbish/run（ext4，root 独占）。
@@ -93,7 +88,19 @@ if [ -z "${PX_RUN_DIR:-}" ] && [ -z "${PX_CONF_DIR:-}" ] && [ -d /data/adb/Print
     rm -rf /data/adb/PrintX 2>/dev/null
 fi
 
-say() { echo "$(date +"%Y-%m-%d %H:%M:%S") $1" >> "$LOG_file" 2>/dev/null; }
+# 日志写入。上限不能只在入口查一次：一次 clean 会逐条记命中项，
+# 动辄上千行，入口查过之后照样能写穿 512KB（实测 4200 行约 460KB 直接冲破）。
+# 这里每写 50 条复查一次体积，超限就地轮转，任何一轮都不会把上限写爆。
+SAY_N=0
+say() {
+    echo "$(date +"%Y-%m-%d %H:%M:%S") $1" >> "$LOG_file" 2>/dev/null
+    SAY_N=$(($SAY_N + 1))
+    [ "$(($SAY_N % 50))" -eq 0 ] || return 0
+    _sz=$(wc -c < "$LOG_file" 2>/dev/null)
+    [ -n "$_sz" ] || return 0
+    [ "$_sz" -ge $(( ${PrintX_LogMaxKB:-512} * 1024 )) ] && mv -f "$LOG_file" "$LOG_file.1" 2>/dev/null
+    return 0
+}
 
 # ---------- 默认配置 ----------
 if [ ! -f "$CONF_file" ]; then
@@ -149,15 +156,6 @@ PrintX_KillBg=false
 # 空间阈值（%）：0 表示关闭；设为 80 表示使用率低于 80% 时跳过目录清理
 PrintX_SpaceGatePct=0
 
-# 删除先进回收站
-PrintX_Trash=true
-
-# 回收站保留天数
-PrintX_TrashDays=3
-
-# 回收站占用上限（MB），超出按最旧删除
-PrintX_TrashMaxMB=2048
-
 # 每轮生成摘要文件 最近一次.txt
 PrintX_Summary=true
 
@@ -188,12 +186,23 @@ PrintX_SysCacheClean=false
 # WebView / Chromium 缓存（只清 Cache 类子目录，不碰 Cookies 与 Local Storage）
 PrintX_WebViewClean=true
 
-# 通用应用外部缓存 /sdcard/Android/data/*/cache，按过期天数清理（默认关闭）
-PrintX_AppDataCacheClean=false
-PrintX_AppDataCacheDays=30
+# 通用应用缓存：外部 /sdcard/Android/data/*/cache 与内部 /data/data/*/cache
+# 只清缓存体积达到门槛(MB)的大包（如 Telegram 这类 G 级缓存），小缓存包保留；
+# 只删 cache 子目录内容，files / databases / shared_prefs 一律不碰
+PrintX_AppDataCacheClean=true
+PrintX_AppDataCacheMinMB=500
 
-# /data/local/tmp 超期文件（默认关闭）
-PrintX_TmpClean=false
+# 应用内媒体缓存：Telegram 等把媒体缓存放 files/ 下而非 cache/，
+# 通用缓存段与 pm trim 都扫不到。按名单根路径只清其下已知媒体子目录，
+# 用户接收/保存的文件目录（如 QQfile_recv）不在名单内，永不触碰
+PrintX_MediaCacheClean=true
+PrintX_MediaCachePaths=Android/data/org.telegram.messenger.web/files/Telegram
+
+# 系统回收站：相册/文件管理器删除项暂存于 .recycle.bin，按定时轮次清空
+PrintX_RecycleClean=true
+
+# /data/local/tmp 超期文件
+PrintX_TmpClean=true
 PrintX_TmpKeepDays=7
 
 # idmap 守卫（/data/resource-cache 被清会让全机应用无法启动，异常自动重建）
@@ -216,7 +225,7 @@ PrintX_FakeExt=true
 # 报告落在配置目录的 残留报告.txt
 PrintX_ReportResidue=true
 
-# 孤儿数据目录（包名已不在应用列表里）直接进回收站，不再问
+# 孤儿数据目录（包名已不在应用列表里）命中后当场直删，不再问
 # 要留某一项就在下面写包名（逗号分隔），none 表示不排除；删除仍过硬保护与白名单
 PrintX_OrphanKeep=none
 
@@ -312,11 +321,12 @@ ensure_conf_keys() {
     for _k in PrintX_A PrintX_B PrintX_C PrintX_Blacklist_check PrintX_DryRun \
         PrintX_SkipRunning PrintX_AllowAppData PrintX_LogMaxKB PrintX_PmTrim PrintX_PmTrimMB \
         PrintX_MemClean PrintX_MemGateMB PrintX_DropCaches PrintX_KillBg PrintX_SpaceGatePct \
-        PrintX_Trash PrintX_TrashDays PrintX_TrashMaxMB PrintX_Summary PrintX_LogClean \
+        PrintX_Summary PrintX_LogClean \
         PrintX_LogKeepDays PrintX_JunkClean PrintX_JunkKeepDays PrintX_Schedule \
         PrintX_OnlyCharging PrintX_OnlyIdleScreen PrintX_OtaClean PrintX_SysCacheClean \
-        PrintX_WebViewClean PrintX_AppDataCacheClean PrintX_AppDataCacheDays PrintX_TmpClean \
-        PrintX_TmpKeepDays PrintX_IdmapGuard PrintX_IdmapMin \
+        PrintX_WebViewClean PrintX_AppDataCacheClean PrintX_AppDataCacheMinMB \
+        PrintX_MediaCacheClean PrintX_MediaCachePaths PrintX_RecycleClean \
+        PrintX_TmpClean PrintX_TmpKeepDays PrintX_IdmapGuard PrintX_IdmapMin \
         PrintX_SdkResidue PrintX_SdkNames PrintX_HashDir PrintX_FakeExt \
         PrintX_ReportResidue PrintX_OrphanKeep \
         PrintX_RootHollow PrintX_HollowMaxKB PrintX_HollowKeep \
@@ -356,9 +366,6 @@ PrintX_MemGateMB=${PrintX_MemGateMB:-1024}
 PrintX_DropCaches=${PrintX_DropCaches:-true}
 PrintX_KillBg=${PrintX_KillBg:-false}
 PrintX_SpaceGatePct=${PrintX_SpaceGatePct:-0}
-PrintX_Trash=${PrintX_Trash:-true}
-PrintX_TrashDays=${PrintX_TrashDays:-3}
-PrintX_TrashMaxMB=${PrintX_TrashMaxMB:-2048}
 PrintX_Summary=${PrintX_Summary:-true}
 
 # 取证与日志清理（按保留天数，默认只清 3 天前的，避免把排障证据全删光）
@@ -378,9 +385,12 @@ PrintX_OnlyIdleScreen=${PrintX_OnlyIdleScreen:-false}
 PrintX_OtaClean=${PrintX_OtaClean:-true}
 PrintX_SysCacheClean=${PrintX_SysCacheClean:-false}
 PrintX_WebViewClean=${PrintX_WebViewClean:-true}
-PrintX_AppDataCacheClean=${PrintX_AppDataCacheClean:-false}
-PrintX_AppDataCacheDays=${PrintX_AppDataCacheDays:-30}
-PrintX_TmpClean=${PrintX_TmpClean:-false}
+PrintX_AppDataCacheClean=${PrintX_AppDataCacheClean:-true}
+PrintX_AppDataCacheMinMB=${PrintX_AppDataCacheMinMB:-500}
+PrintX_MediaCacheClean=${PrintX_MediaCacheClean:-true}
+PrintX_MediaCachePaths=${PrintX_MediaCachePaths:-Android/data/org.telegram.messenger.web/files/Telegram}
+PrintX_RecycleClean=${PrintX_RecycleClean:-true}
+PrintX_TmpClean=${PrintX_TmpClean:-true}
 PrintX_TmpKeepDays=${PrintX_TmpKeepDays:-7}
 
 # idmap 守卫：/data/resource-cache 被清空会让 zygote SIGABRT、所有新应用起不来
@@ -465,8 +475,8 @@ MODE="all"
 case "$CMD" in
     ""|clean)   MODE="all" ;;
     dry)        PrintX_DryRun=true; MODE="all" ;;
-    trim|mem|report|check|trash|restore|purge|sdk|hollow|dbg|pg|pgwatch|pg_once|pg_unfreeze) MODE="$CMD" ;;
-    status|action) ;;
+    trim|mem|report|check|sdk|hollow|dbg|pg|pgwatch|pg_once|pg_unfreeze) MODE="$CMD" ;;
+    status) ;;
     *)          MODE="" ;;
 esac
 
@@ -547,6 +557,29 @@ case "$PG_HZ" in ''|*[!0-9]*) PG_HZ=100 ;; esac
 PG_PROTECT=" init kthreadd zygote zygote64 system_server surfaceflinger audioserver mediaserver netd vold logd kswapd0 magiskd ksud apd procguard.sh printx.sh"
 
 pg_log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$PG_LOGF" 2>/dev/null; }
+
+# 采样进程的唯一性口径（service / watch / pg 三处共用，不再各写一套）：
+#   真实例 = mon.pid 活着 + cmdline 是 pg + **它正是持 pg.lock 的那个**。
+# 前两条是 v2.0.5 之前的旧口径，漏了第三条：mon.pid 会被后起的实例覆盖写，
+# 早先那份进程还在跑却已不在 mon.pid 里，旧口径就永远发现不了它（实测 pid 18326 活了 7 小时）。
+pg_alive() {
+    _pa=$(cat "$PG_RUN/mon.pid" 2>/dev/null)
+    [ -n "$_pa" ] || return 1
+    [ -d "/proc/$_pa" ] || return 1
+    tr '\0' ' ' < "/proc/$_pa/cmdline" 2>/dev/null | grep -q "printx.sh pg " || return 1
+    _al=$(cat "$PG_RUN/pg.lock/pid" 2>/dev/null)
+    [ "$_al" = "$_pa" ] || return 1
+    return 0
+}
+
+# 按命令行收掉除自身与父进程以外的所有采样进程：旧版本无锁实例、被 mon.pid 覆盖掉的孤儿都在这里清。
+pg_reclaim() {
+    for _rp in $(ps -A -o pid,args 2>/dev/null | awk '$4=="pg" && $3 ~ /printx\.sh$/ {print $1}'); do
+        [ "$_rp" = "$$" ] && continue
+        [ "$_rp" = "$PPID" ] && continue
+        kill "$_rp" 2>/dev/null
+    done
+}
 pg_num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
 
 # 进程启动时刻（/proc/<pid>/stat 第 22 字段，单位 clock tick）。
@@ -962,6 +995,36 @@ pg_scan() {
 
 pg_run_loop() {
     mkdir -p "$PG_RUN" "$PG_STATE" "$PG_SAMPLES" "$PG_LOGD" 2>/dev/null
+    # 单实例锁：唯一性由被派生方自己持有，不再靠调用方读 mon.pid 判断。
+    # 出过的现场：mon.pid 被清掉后 start_pg 与 watch 都以为"没在跑"，各起一份，
+    # 两份同时采样、同时冻结/解冻，mon.pid 只剩后起那份，前一份成了没人管的孤儿（实测 pid 18326 与 22019）。
+    # mkdir 是原子的：抢不到先看持锁进程还活着吗，活着就是真实例，本进程退出；
+    # 只有持锁 pid 已死（SIGKILL 残留）才回收陈旧锁重试一次。
+    pg_lock_try() { mkdir "$PG_RUN/pg.lock" 2>/dev/null; }
+    if ! pg_lock_try; then
+        _pl=$(cat "$PG_RUN/pg.lock/pid" 2>/dev/null)
+        if [ -z "$_pl" ]; then
+            # 持锁进程刚 mkdir 完还没写 pid，给它一次落盘的机会再判
+            sleep 1
+            _pl=$(cat "$PG_RUN/pg.lock/pid" 2>/dev/null)
+        fi
+        if [ -n "$_pl" ] && [ -d "/proc/$_pl" ] && tr '\0' ' ' < "/proc/$_pl/cmdline" 2>/dev/null | grep -q "printx.sh pg "; then
+            pg_log "SKIP 已有采样实例在跑(pid=$_pl)，本进程退出 pid=$$"
+            exit 0
+        fi
+        rm -rf "$PG_RUN/pg.lock" 2>/dev/null
+        if ! pg_lock_try; then
+            pg_log "SKIP 采样锁被占用且回收失败，本进程退出 pid=$$"
+            exit 0
+        fi
+    fi
+    echo $$ > "$PG_RUN/pg.lock/pid" 2>/dev/null
+    trap 'rm -rf "$PG_RUN/pg.lock" 2>/dev/null' EXIT INT TERM HUP
+    # 抢到锁即代表本进程是唯一实例：此刻还在跑的其它 pg 都是孤儿（旧版本无锁进程，
+    # 或 mon.pid 被覆盖后没人管的那些），统一走 pg_reclaim 收掉，否则会和本实例一起采样、一起冻结/解冻。
+    pg_reclaim
+    pg_log "RECLAIM 抢到锁 pid=$$，已按命令行收掉其它采样实例"
+    # mon.pid 只作诊断与 watch 的快速路径，不承担唯一性职责——唯一性在 pg.lock。
     echo $$ > "$PG_RUN/mon.pid"
     pg_log "START pid=$$ interval=${PG_INTERVAL}s threshold=${PG_CPU}% hz=$PG_HZ"
     if [ -f "$PG_RUN/.cfgbad" ]; then
@@ -981,6 +1044,7 @@ pg_run_loop() {
         sleep "$PG_INTERVAL"
     done
     rm -f "$PG_RUN/mon.pid"
+    rm -rf "$PG_RUN/pg.lock" 2>/dev/null
     pg_log "EXIT 监控退出"
 }
 
@@ -1143,18 +1207,13 @@ if [ "$CMD" = "service" ]; then
             nohup sh "$MODULE_PATH/printx.sh" watch >/dev/null 2>&1 &
     }
 
-    # 起进程守护采样（幂等：pid 文件指向的采样进程还活着就不重复起）
+    # 起进程守护采样（幂等：确认是真实例才跳过；旧版遗留的孤儿先收掉再起）
     # 沙箱模式（PX_MODULE_PATH）不启动，避免污染用例计数；总开关关闭时也不起。
     start_pg() {
         [ "$PG_ENABLE" -eq 1 ] || return 0
         [ -z "${PX_MODULE_PATH:-}" ] || return 0
-        _pp=$(cat "$PG_RUN/mon.pid" 2>/dev/null)
-        if [ -n "$_pp" ] && [ -d "/proc/$_pp" ] && [ "$_pp" != "$$" ] && [ "$_pp" != "$PPID" ]; then
-            # 只认命令行确实是采样进程的：pid 复用会把无关进程当成已在跑
-            if tr '\0' ' ' < "/proc/$_pp/cmdline" 2>/dev/null | grep -q "printx.sh pg "; then
-                return 0
-            fi
-        fi
+        pg_alive && return 0
+        pg_reclaim
         rm -f "$PG_RUN/mon.pid" 2>/dev/null
         mkdir -p "$PG_RUN" "$PG_STATE" "$PG_SAMPLES" "$PG_LOGD" 2>/dev/null
         rm -f "$PG_RUN/stopped" 2>/dev/null
@@ -1195,24 +1254,18 @@ if [ "$CMD" = "service" ]; then
     # cron 表达式必须按真实模块根和配置生成：路径写死 /data/adb/modules 时，
     # KernelSU/APatch 上定时任务会静默失效
     apply_cron
-    chmod 755 "$MODULE_PATH/printx.sh" "$MODULE_PATH/service.sh" "$MODULE_PATH/action.sh" 2>/dev/null
+    chmod 755 "$MODULE_PATH/printx.sh" "$MODULE_PATH/service.sh" 2>/dev/null
 
     # 停掉本模块旧的 crond（停完等一下再起，避免 ps 还看得到旧进程导致 start_crond 跳过）
     for pid in $(ps -A -o pid,args 2>/dev/null | grep "crond -c $MODULE_PATH/cron.d" | grep -v grep | awk '{print $1}'); do
         kill "$pid" 2>/dev/null
     done
-    # 换版本时旧的采样进程还在跑旧逻辑，标记停掉由 start_pg 起新的
-    if [ -f "$PG_RUN/mon.pid" ]; then
-        _old_pg=$(cat "$PG_RUN/mon.pid" 2>/dev/null)
-        case "$_old_pg" in
-            ''|*[!0-9]*) ;;
-            *)
-                if kill -0 "$_old_pg" 2>/dev/null && tr '\0' ' ' < "/proc/$_old_pg/cmdline" 2>/dev/null | grep -q "printx.sh pg "; then
-                    kill "$_old_pg" 2>/dev/null
-                fi
-                ;;
-        esac
-    fi
+    # 换版本时旧的采样进程还在跑旧逻辑：按命令行全量收人，不能只认 mon.pid——
+    # mon.pid 只指向最后起的那个，多实例时其余的都留成孤儿（实测 pid 18326 就是这么活下来的）。
+    for _old_pg in $(ps -A -o pid,args 2>/dev/null | awk '$4=="pg" && $3 ~ /printx\.sh$/ {print $1}'); do
+        [ "$_old_pg" = "$$" ] && continue
+        kill "$_old_pg" 2>/dev/null
+    done
     sleep 1
 
     start_crond
@@ -1304,7 +1357,7 @@ if [ "$CMD" = "watch" ]; then
             case "$_gp" in
                 ''|*[!0-9]*) ;;
                 *)
-                    if kill -0 "$_gp" 2>/dev/null && tr '\0' ' ' < "/proc/$_gp/cmdline" 2>/dev/null | grep -q "printx.sh pg "; then
+                    if pg_alive; then
                         _gneed=0
                         if [ -f "$PG_RUN/mon.hb" ]; then
                             _ghb=$(cat "$PG_RUN/mon.hb" 2>/dev/null)
@@ -1334,6 +1387,8 @@ if [ "$CMD" = "watch" ]; then
                     ;;
             esac
             if [ "$_gneed" -eq 1 ]; then
+                # 重拉前先按命令行收掉所有旧实例：只 rm mon.pid 会把它留成谁都发现不了的孤儿
+                pg_reclaim
                 rm -f "$PG_RUN/mon.pid" 2>/dev/null
                 mkdir -p "$PG_RUN" "$PG_STATE" "$PG_SAMPLES" "$PG_LOGD" 2>/dev/null
                 MODULE_PATH="$MODULE_PATH" RUN_DIR="$RUN_DIR" \
@@ -1520,16 +1575,15 @@ if [ "$CMD" = "guard" ]; then
     exit 0
 fi
 # =====================================================================
-# status / action —— 无界面模块的唯一入口
-# 点面具的「操作」= action：立刻跑一轮清理，再把结果打出来。
-# 命令行看状态用 status。两条都不弹界面、不唤起浏览器。
+# status —— 命令行只读状态入口
+# 不弹界面、不唤起浏览器，仅回显运行状态。
 # =====================================================================
 case "$CMD" in
-status|action)
+status)
 
     show_status() {
         echo "=== 清理守护 ==="
-        echo "当前配置：$([ "$PrintX_DryRun" = "true" ] && echo 演练模式 || echo 正式模式)  调度：$(sched_label)  回收站：$([ "$PrintX_Trash" = "true" ] && echo 开启 || echo 关闭)"
+        echo "当前配置：$([ "$PrintX_DryRun" = "true" ] && echo 演练模式 || echo 正式模式)  调度：$(sched_label)  清理：命中即直删"
         if [ -f "$SUM_file" ]; then
             echo "--- 上次运行 ---"
             sed -n '1,12p' "$SUM_file"
@@ -1538,13 +1592,6 @@ status|action)
             echo "暂无运行记录"
         fi
         echo "---"
-        if [ -d "$TRASH" ]; then
-            sz=$(du -sm "$TRASH" 2>/dev/null | awk '{print $1}')
-            n=$(ls "$TRASH" 2>/dev/null | wc -l)
-            echo "回收站：${n} 批 / ${sz:-0}MB（保留 ${PrintX_TrashDays:-3} 天，上限 ${PrintX_TrashMaxMB:-2048}MB）"
-        else
-            echo "回收站：空"
-        fi
         if ps -A -o args 2>/dev/null | grep "printx.sh watch" | grep -v grep | grep -q .; then
             echo "存活看护：运行中"
         else
@@ -1575,11 +1622,6 @@ status|action)
 
     case "$CMD" in
         status) show_status; exit 0 ;;
-        action)
-            sh "$MODULE_PATH/printx.sh" clean >/dev/null 2>&1
-            show_status
-            exit 0
-            ;;
     esac
     ;;
 esac
@@ -1590,15 +1632,15 @@ esac
 # 未知子命令直接报错：不落到清理流程（打错一个字母就真清理是不可接受的）
 if [ -z "$MODE" ]; then
     echo "未知命令：$CMD"
-    echo "用法：sh printx.sh <clean|dry|trim|mem|report|check <路径>|trash|restore <批次>|purge <批次|all>|sdk|hollow|status|action>"
+    echo "用法：sh printx.sh <clean|dry|trim|mem|report|check <路径>|sdk|hollow|dbg|status>"
+    echo "守护：sh printx.sh <pg|pg_once|pg_unfreeze|watch|pgwatch>"
     exit 2
 fi
 
 # ---------- 清理互斥锁 ----------
 # 定时触发时用户可能同时在管理器点「立即清理」。两个进程同时遍历、
-# 同时 mv 同一批文件，失败的那个会以为回收站写坏了，白跑一轮还丢批次记录。
-# dry 也加锁：dry 会写日志、写摘要、清理回收站过期批次（现在改成只报告），
-# 与 clean 并发时摘要会互相覆盖。
+# 同时删同一批文件，失败的那个会误判目标已不存在，白跑一轮还可能漏记。
+# dry 也加锁：dry 会写日志、写摘要，与 clean 并发时摘要会互相覆盖。
 CLEAN_LOCK="$RUN_DIR/clean.lock"
 CLEAN_OWNER=0
 release_clean_lock() { [ "$CLEAN_OWNER" = "1" ] && rm -rf "$CLEAN_LOCK" 2>/dev/null; }
@@ -1688,6 +1730,12 @@ fi
 hard_denied() {
     case "$1" in
         ""|"/"|"/data"|"/data/"|"/data/media"|"$MEDIA_ROOT"|"$MEDIA_ROOT/") return 0 ;;
+        # 0 盘的系统隐藏目录：里面该清的是条目（由 RecycleClean 段负责），
+        # 目录本身归系统所有。空目录/空壳两段只看目录是否为空，
+        # 不留这道保护就会把清空后的 .recycle.bin 整个 rmdir 掉（实测发生过）。
+        "$MEDIA_ROOT"/.recycle.bin|"$MEDIA_ROOT"/.recycle.bin/|"$MEDIA_ROOT"/.recycle.bin/*) return 0 ;;
+        "$MEDIA_ROOT"/.Trash|"$MEDIA_ROOT"/.Trash/|"$MEDIA_ROOT"/.Trashes|"$MEDIA_ROOT"/.Trashes/) return 0 ;;
+        "$MEDIA_ROOT"/.transforms|"$MEDIA_ROOT"/.thumbnails) return 0 ;;
         # 显式放行的取证/日志目录（只允许删其下的具体文件，目录本身仍受保护）
         "/data/anr/"*|"/data/tombstones/"*|"/data/system/dropbox/"*|"/data/log/"*) return 1 ;;
         /data/adb*|/data/system*|/data/misc*|/data/local*|/data/property*|/data/vendor*|/data/apex*|/data/dalvik-cache*) return 0 ;;
@@ -1717,6 +1765,16 @@ is_cache_path() {
         */cache|*/cache/|*/cache/*) return 0 ;;
         */Cache|*/Cache/|*/Cache/*) return 0 ;;
         */cache2|*/cache2/|*/cache2/*) return 0 ;;
+    esac
+    return 1
+}
+
+# 是否属于"编译缓存"目录（JS/Wasm 字节码、着色器、图形后端编译产物）。
+# 这类目录重建后会重新生成，但清掉会让下次启动重新全量编译、掉帧发热，
+# 按约束永久保留不清。判定只看 basename，避免被上层路径前缀绕过。
+is_compile_cache() {
+    case "${1##*/}" in
+        "Code Cache"|"GPUCache"|"ShaderCache"|"DawnCache"|"GraphiteDawnCache"|"CodeCache") return 0 ;;
     esac
     return 1
 }
@@ -1842,91 +1900,6 @@ mem_reclaim() {
     say "内存回收完成：页面缓存 -${freed}MB，空闲 +${freedfree}MB，可用 ${before}MB → ${after}MB"
 }
 
-# ---------- 回收站 ----------
-SESSION=""
-TRASHED=0
-TRASHKB=0
-PURGED=0
-PURGEKB=0
-
-trash_session() {
-    [ -n "$SESSION" ] && return 0
-    SESSION="$TRASH/$(date +%s)"
-    mkdir -p "$SESSION" 2>/dev/null || SESSION=""
-}
-
-trash_put() {
-    p="$1"
-    [ "$PrintX_Trash" = "true" ] || return 1
-    trash_session
-    [ -z "$SESSION" ] && return 1
-    base=$(basename "$p")
-    dst="$SESSION/$base"
-    [ -e "$dst" ] && dst="$SESSION/${base}.$RANDOM"
-    if mv "$p" "$dst" 2>/dev/null; then
-        kb=$(du -sk "$dst" 2>/dev/null | awk '{print $1}')
-        [ -z "$kb" ] && kb=0
-        [ -d "$SESSION/manifest" ] && rm -f "$SESSION/manifest"
-        # 记 4 列：时间戳 / 原始路径 / 落盘文件名 / 大小KB。第 3 列让 restore 能精确找回，
-        # 不依赖 basename（重名时落盘名带 .RANDOM 后缀）。旧批次只有 3 列，restore 里兼容。
-        printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$p" "$(basename "$dst")" "$kb" >> "$SESSION/manifest"
-        TRASHED=$((TRASHED + 1))
-        TRASHKB=$((TRASHKB + kb))
-        say "移入回收站 $p (${kb}KB)"
-        return 0
-    fi
-    return 1
-}
-
-trash_purge() {
-    [ "$PrintX_Trash" = "true" ] || return 0
-    [ -d "$TRASH" ] || return 0
-    now=$(date +%s)
-    expire=$((PrintX_TrashDays * 86400))
-
-    # 演练模式只报告不删。回收站里是用户还能还原的东西，
-    # 「演练（不删除）」就必须连回收站的过期清理一起停掉，
-    # 否则点一次演练就把过期批次真删了，与按钮承诺相反。
-    if [ "$PrintX_DryRun" = "true" ]; then
-        for p in "$TRASH"/*; do
-            [ -d "$p" ] || continue
-            d=${p##*/}
-            age=$((now - d))
-            [ "$age" -lt 0 ] && continue
-            [ "$age" -ge "$expire" ] && say "演练-将真删过期批次 $d（未执行）"
-        done
-        return 0
-    fi
-    for p in "$TRASH"/*; do
-        [ -d "$p" ] || continue
-        d=${p##*/}
-        age=$((now - d))
-        [ "$age" -lt 0 ] && continue
-        if [ "$age" -ge "$expire" ]; then
-            kb=$(du -sk "$p" 2>/dev/null | awk '{print $1}')
-            [ -z "$kb" ] && kb=0
-            rm -rf "$p" 2>/dev/null && {
-                PURGED=$((PURGED + 1)); PURGEKB=$((PURGEKB + kb))
-                say "回收站过期真删 $d (${kb}KB)"
-            }
-        fi
-    done
-    max=$((PrintX_TrashMaxMB * 1024))
-    [ "$max" -le 0 ] && return 0
-    while :; do
-        used=$(du -sk "$TRASH" 2>/dev/null | awk '{print $1}')
-        [ -z "$used" ] && break
-        [ "$used" -le "$max" ] && break
-        oldest=$(ls "$TRASH" 2>/dev/null | sort -n | head -1)
-        [ -z "$oldest" ] && break
-        kb=$(du -sk "$TRASH/$oldest" 2>/dev/null | awk '{print $1}')
-        [ -z "$kb" ] && kb=0
-        rm -rf "$TRASH/$oldest" 2>/dev/null || break
-        PURGED=$((PURGED + 1)); PURGEKB=$((PURGEKB + kb))
-        say "回收站超配额真删 $oldest (${kb}KB)"
-    done
-}
-
 # ---------- 删除 ----------
 DIR=0
 FILE=0
@@ -1951,6 +1924,8 @@ junk_path() {
     return 1
 }
 
+# 直删：安全闸门（硬禁止 / 白名单 / 应用数据保护 / 运行中跳过）通过后当场 rm -rf。
+# 不进回收站：命中的缓存与残留均可重建，当场释放空间，不占回滚配额。
 delete_path() {
     p="$1"
     if hard_denied "$p"; then say "已跳过(保护路径): $p"; SKIPPED=$((SKIPPED + 1)); return 0; fi
@@ -1973,24 +1948,24 @@ delete_path() {
         return 0
     fi
 
-    if trash_put "$p"; then
+    if rm -rf "$p" 2>/dev/null; then
         if [ "$kind" = "文件夹" ]; then DIR=$((DIR + 1)); else FILE=$((FILE + 1)); fi
+        say "删除${kind} $p（直删）"
+    fi
+}
+
+# 孤儿数据目录直删：已由 pm 列表证明包名不存在，只需过硬禁止/白名单，
+# 不套用应用数据闸门（目录本身就是被卸载包留下的 data 目录，非 cache）。
+delete_orphan() {
+    p="$1"
+    if hard_denied "$p"; then say "已跳过(保护路径): $p"; SKIPPED=$((SKIPPED + 1)); return 0; fi
+    if whitelisted "$p"; then say "已跳过(白名单): $p"; SKIPPED=$((SKIPPED + 1)); return 0; fi
+    [ -e "$p" ] || return 0
+    if [ "$PrintX_DryRun" = "true" ]; then
+        say "演练-将删除孤儿数据目录 $p"
         return 0
     fi
-
-    # 回收站写入失败要分两种情况，不能一律硬删：
-    #   - 用户主动把回收站关了：本来就该直删，日志写明"回收站已关闭"
-    #   - 开着回收站却失败（磁盘满、FUSE 异常、并发时被另一轮抢走）：
-    #     这时硬删等于骗人——用户以为还能还原，文件其实已经没了。一律跳过留痕。
-    if [ "$PrintX_Trash" != "true" ]; then
-        if rm -rf "$p" 2>/dev/null; then
-            if [ "$kind" = "文件夹" ]; then DIR=$((DIR + 1)); else FILE=$((FILE + 1)); fi
-            say "删除${kind} $p（回收站已关闭）"
-        fi
-    else
-        say "已跳过(回收站写入失败): $p"
-        SKIPPED=$((SKIPPED + 1))
-    fi
+    rm -rf "$p" 2>/dev/null && say "孤儿数据目录已直删 $p"
 }
 
 # ---------- 系统日志/取证 + 系统垃圾 ----------
@@ -2098,11 +2073,14 @@ white_prefix() {
 
 # 额外清理的硬禁止路径：不论配置怎么开、白名单怎么写，都绝对不删。
 # /data/resource-cache 是 idmap 存放地，删掉会让 zygote SIGABRT、所有应用起不来。
+# Code Cache / GPUCache 等编译产物见 is_compile_cache，永久保留。
 extra_forbidden() {
     case "$1" in
         /data/resource-cache|/data/resource-cache/*) return 0 ;;
         /data/dalvik-cache|/data/dalvik-cache/*) return 0 ;;
+        */code_cache|*/code_cache/*) return 0 ;;
     esac
+    is_compile_cache "$1" && return 0
     return 1
 }
 
@@ -2175,11 +2153,12 @@ extra_clean() {
         done
     fi
 
-    # 3. WebView / Chromium 缓存：只清 Cache 类目录内的内容
-    #    Cookies / Local Storage / IndexedDB 一律不动，避免掉登录态
+    # 3. WebView / Chromium 缓存：只清 HTTP 资源缓存
+    #    Cookies / Local Storage / IndexedDB 不动，避免掉登录态；
+    #    Code Cache（JS 编译缓存）与 GPUCache（着色器编译缓存）属编译产物，保留不清
     if [ "$PrintX_WebViewClean" = "true" ]; then
         find "${SYS_ROOT}/data/data" "${SYS_ROOT}/data/user_de/0" -maxdepth 8 -type d -path "*/app_webview/*" \
-            \( -name Cache -o -name "Code Cache" -o -name GPUCache -o -name "HTTP Cache" -o -name CacheStorage \) 2>/dev/null > "$CONF_DIR/.extra.list"
+            \( -name Cache -o -name "HTTP Cache" -o -name CacheStorage \) 2>/dev/null > "$CONF_DIR/.extra.list"
         while IFS= read -r d; do
             [ -d "$d" ] || continue
             extra_empty_dir "$d"
@@ -2187,18 +2166,64 @@ extra_clean() {
         rm -f "$CONF_DIR/.extra.list"
     fi
 
-    # 4. 通用外部缓存（默认关闭，按过期天数）
+    # 4. 通用应用缓存：外部 Android/data 与内部 /data/data 下的大包 cache，
+    #    体积达门槛(MinMB)才清，小缓存包保留；只删 cache 子目录内容，files/databases 不碰
     if [ "$PrintX_AppDataCacheClean" = "true" ]; then
-        find "$MEDIA_ROOT/Android/data" -maxdepth 3 -type d -name cache 2>/dev/null > "$CONF_DIR/.extra.list"
+        ac_minmb="${PrintX_AppDataCacheMinMB:-500}"
+        case "$ac_minmb" in ''|*[!0-9]*) ac_minmb=500 ;; esac
+        [ "$ac_minmb" -gt 102400 ] && ac_minmb=102400
+        ac_minkb=$((ac_minmb * 1024))
+        {
+            find "$MEDIA_ROOT/Android/data" -maxdepth 3 -type d -name cache 2>/dev/null
+            find "${SYS_ROOT}/data/data" -maxdepth 3 -type d -name cache 2>/dev/null
+        } > "$CONF_DIR/.extra.list"
         while IFS= read -r d; do
             [ -d "$d" ] || continue
-            find "$d" -mindepth 1 -mtime +"$PrintX_AppDataCacheDays" 2>/dev/null > "$CONF_DIR/.extra.list2"
+            ac_cs=$(du -sk "$d" 2>/dev/null | cut -f1); ac_cs=${ac_cs:-0}
+            if [ "$ac_minkb" -gt 0 ] && [ "$ac_cs" -lt "$ac_minkb" ]; then continue; fi
+            find "$d" -mindepth 1 2>/dev/null > "$CONF_DIR/.extra.list2"
             while IFS= read -r x; do
                 [ -e "$x" ] || continue
                 extra_rm "$x"
             done < "$CONF_DIR/.extra.list2"
         done < "$CONF_DIR/.extra.list"
         rm -f "$CONF_DIR/.extra.list" "$CONF_DIR/.extra.list2"
+    fi
+
+    # 4b. 应用内媒体缓存：Telegram 把媒体缓存在 files/Telegram 下，
+    #     不走 cache/ 目录，系统与 pm trim 都收不到，安全卫士却按缓存口径统计。
+    #     只清名单根路径下的已知媒体子目录；同层用户接收/保存目录不在清单内，
+    #     永不触碰（如 QQ 的 Tencent/QQfile_recv 属用户文件）。
+    if [ "$PrintX_MediaCacheClean" = "true" ]; then
+        for _mrel in $(printf '%s' "$PrintX_MediaCachePaths" | tr ',' ' '); do
+            _mroot="$MEDIA_ROOT/$_mrel"
+            [ -d "$_mroot" ] || continue
+            for _mname in "Telegram Video" "Telegram Images" "Telegram Documents" \
+                          "Telegram Audio" "Telegram Files" "Telegram Stories"; do
+                _mdir="$_mroot/$_mname"
+                [ -d "$_mdir" ] || continue
+                find "$_mdir" -mindepth 1 2>/dev/null > "$CONF_DIR/.extra.list"
+                while IFS= read -r x; do
+                    [ -e "$x" ] || continue
+                    extra_rm "$x"
+                done < "$CONF_DIR/.extra.list"
+                rm -f "$CONF_DIR/.extra.list"
+            done
+        done
+    fi
+
+    # 4c. 系统回收站：相册与文件管理器删除项暂存于 .recycle.bin，
+    #     不点"彻底删除"就一直占空间；按定时轮次清空，只清条目不动目录本身
+    if [ "$PrintX_RecycleClean" = "true" ]; then
+        for _rb in "$MEDIA_ROOT/.recycle.bin" "$MEDIA_ROOT/.Trash" "$MEDIA_ROOT/.Trashes"; do
+            [ -d "$_rb" ] || continue
+            find "$_rb" -mindepth 1 -maxdepth 1 2>/dev/null > "$CONF_DIR/.extra.list"
+            while IFS= read -r x; do
+                [ -e "$x" ] || continue
+                extra_rm "$x"
+            done < "$CONF_DIR/.extra.list"
+            rm -f "$CONF_DIR/.extra.list"
+        done
     fi
 
     # 5. /data/local/tmp 超期文件（默认关闭，只删文件不删目录）
@@ -2367,14 +2392,8 @@ residue_report() {
                 continue
             fi
             # 不能复用 delete_path：它按「应用数据且非缓存」保护 Android/data 下的目录，
-            # 会把孤儿目录一起挡掉。这里已经用 pm 列表证明包名不存在，单独走回收站通道。
-            if hard_denied "$_rp" || whitelisted "$_rp"; then
-                say "已跳过(保护/白名单) $_rp"
-            elif trash_put "$_rp"; then
-                say "孤儿数据目录已移入回收站 $_rp"
-            else
-                say "已跳过(回收站写入失败) $_rp"
-            fi
+            # 会把孤儿目录一起挡掉。孤儿专用 delete_orphan，过保护/白名单闸门后直删。
+            delete_orphan "$_rp"
         done
     done
 
@@ -2382,7 +2401,7 @@ residue_report() {
     if [ "$RPT_N" -gt 0 ]; then
         {
             echo "# 生成时间：$(date +"%Y-%m-%d %H:%M:%S")"
-            echo "# 孤儿目录（包名已不在应用列表）已进回收站；要保留某项请写进 PrintX_OrphanKeep"
+            echo "# 孤儿目录（包名已不在应用列表）已直删；要保留某项请写进 PrintX_OrphanKeep"
             cat "$RPT_FILE.tmp"
         } > "$RPT_FILE" 2>/dev/null
         RPT_MSG="发现 ${RPT_N} 项（见 残留报告.txt）"
@@ -2396,7 +2415,7 @@ residue_report() {
 
 # ---------- 空壳目录链 ----------
 # 判据不看目录名，只看内容，两级收敛：
-#  1) 整棵子树 0 个文件 → 纯空壳（SDK 初始化时建了骨架却没写入）→ 整棵进回收站
+#  1) 整棵子树 0 个文件 → 纯空壳（SDK 初始化时建了骨架却没写入）→ 整棵直删
 #  2) 子树里有文件 → 逐个文件判是不是残留特征文件；全是才收整棵，有一个不是就整棵留下
 HOLLOW_MSG="未执行"
 HOLLOW_N=0
@@ -2499,13 +2518,8 @@ HOLLOWEOF
             HOLLOW_N=$((HOLLOW_N + 1)); HOLLOW_KB=$((HOLLOW_KB + _hkb))
             continue
         fi
-        if trash_put "$_hd"; then
-            HOLLOW_N=$((HOLLOW_N + 1)); HOLLOW_KB=$((HOLLOW_KB + _hkb))
-            say "空壳目录已移入回收站 $_hd ($_why / ${_hkb}KB)"
-        else
-            HOLLOW_KEEP=$((HOLLOW_KEEP + 1))
-            say "已跳过(回收站写入失败) $_hd"
-        fi
+        delete_path "$_hd"
+        HOLLOW_N=$((HOLLOW_N + 1)); HOLLOW_KB=$((HOLLOW_KB + _hkb))
     done
 
     if [ "$PrintX_DryRun" = "true" ]; then
@@ -2523,7 +2537,7 @@ HOLLOWEOF
 #  2) 界面 dump XML —— uiautomator dump 输出，首行固定是 <hierarchy rotation=
 #  3) NSS 证书库 DB —— SQLite 头 + nssPublic/nssPrivate 表名；Firefox 的库本该待在 /data/data 下
 # 判据全落在文件内容上而不是文件名：改过名的照样抓得到，同名的用户文件也不会被误伤。
-# 默认只清 PrintX_DbgAge 天前的——刚抓下来还在调试的不动，且全部走回收站可还原。
+# 默认只清 PrintX_DbgAge 天前的——刚抓下来还在调试的不动，命中后当场直删。
 DBG_MSG="未执行"
 DBG_N=0
 DBG_KB=0
@@ -2611,13 +2625,8 @@ dbg_residue_scan() {
                 DBG_N=$((DBG_N + 1)); DBG_KB=$((DBG_KB + _dkb))
                 continue
             fi
-            if trash_put "$_dp"; then
-                DBG_N=$((DBG_N + 1)); DBG_KB=$((DBG_KB + _dkb))
-                say "调试残留已移入回收站($_dkind) $_dp"
-            else
-                DBG_SKIP=$((DBG_SKIP + 1))
-                say "已跳过(回收站写入失败) $_dp"
-            fi
+            delete_path "$_dp"
+            DBG_N=$((DBG_N + 1)); DBG_KB=$((DBG_KB + _dkb))
         done < "$CONF_DIR/.dbg.list"
     fi
     rm -f "$CONF_DIR/.dbg.list"
@@ -2630,7 +2639,7 @@ dbg_residue_scan() {
     [ "$DBG_SKIP" -gt 0 ] && DBG_MSG="$DBG_MSG，保留 ${DBG_SKIP} 项"
 }
 
-# ---------- 子命令：只读/回收站操作，不进清理流程 ----------
+# ---------- 子命令：只读排障操作，不进清理流程 ----------
 case "$MODE" in
 check)
     shift
@@ -2668,84 +2677,7 @@ check)
             exit 0
         fi
     fi
-    echo "结论：会被清理（进回收站，保留 ${PrintX_TrashDays} 天可还原）"
-    exit 0
-    ;;
-trash)
-    if [ ! -d "$TRASH" ]; then
-        echo "回收站为空"
-        exit 0
-    fi
-    printf '批次\t项数\t大小KB\n'
-    for p in "$TRASH"/*; do
-        [ -d "$p" ] || continue
-        d=${p##*/}
-        _n=$(grep -c . "$p/manifest" 2>/dev/null)
-        [ -n "$_n" ] || _n=0
-        _kb=$(du -sk "$p" 2>/dev/null | awk '{print $1}')
-        printf '%s\t%s\t%s\n' "$d" "$_n" "${_kb:-0}"
-    done
-    echo "---"
-    echo "还原：sh printx.sh restore <批次>"
-    echo "删除：sh printx.sh purge <批次|all>"
-    exit 0
-    ;;
-restore)
-    shift
-    batch="$1"
-    if [ -z "$batch" ]; then
-        echo "用法：sh printx.sh restore <批次>"
-        exit 1
-    fi
-    sess="$TRASH/$batch"
-    if [ ! -d "$sess" ]; then
-        echo "批次不存在：$batch"
-        exit 1
-    fi
-    if [ ! -f "$sess/manifest" ]; then
-        echo "批次没有清单，无法还原"
-        exit 1
-    fi
-    ok=0; bad=0
-    TAB=$(printf '\t')
-    while IFS="$TAB" read -r ts orig nm kb; do
-        [ -n "$orig" ] || continue
-        # 旧格式只有 3 列：落盘名就是 basename
-        [ -n "$nm" ] || nm=$(basename "$orig")
-        src="$sess/$nm"
-        if [ ! -e "$src" ]; then
-            echo "跳过（已不在回收站）：$orig"
-            bad=$((bad + 1))
-            continue
-        fi
-        dst="$orig"
-        [ -e "$dst" ] && dst="$orig.restored"
-        mkdir -p "$(dirname "$dst")" 2>/dev/null
-        if mv "$src" "$dst" 2>/dev/null; then
-            echo "已还原：$dst"
-            ok=$((ok + 1))
-        else
-            echo "还原失败：$orig"
-            bad=$((bad + 1))
-        fi
-    done < "$sess/manifest"
-    echo "完成：成功 $ok 项，失败 $bad 项"
-    [ "$bad" -eq 0 ] && rm -f "$sess/manifest" 2>/dev/null
-    rmdir "$sess" 2>/dev/null
-    exit 0
-    ;;
-purge)
-    shift
-    b="$1"
-    if [ -z "$b" ] || [ "$b" = "all" ]; then
-        rm -rf "$TRASH"/* 2>/dev/null
-        echo "已清空回收站"
-    elif [ -d "$TRASH/$b" ]; then
-        rm -rf "$TRASH/$b" 2>/dev/null
-        echo "已删除批次 $b"
-    else
-        echo "批次不存在：$b"
-    fi
+    echo "结论：会被清理（命中后当场直删）"
     exit 0
     ;;
 esac
@@ -2840,10 +2772,8 @@ if [ "$GATE" = "执行" ] && [ "$PrintX_A" = "true" ]; then
             whitelisted "$d" && continue
             if [ "$PrintX_DryRun" = "true" ]; then
                 say "演练-将删除空文件夹 $d"
-            elif trash_put "$d"; then
-                :
-            else
-                rmdir "$d" 2>/dev/null && say "删除空文件夹 $d"
+            elif rmdir "$d" 2>/dev/null; then
+                say "删除空文件夹 $d"
             fi
         done < "$CONF_DIR/.empty.list"
     fi
@@ -2876,8 +2806,6 @@ if [ "$PrintX_IdmapGuard" = "true" ] && [ -f "$MODULE_PATH/printx.sh" ]; then
     sh "$MODULE_PATH/printx.sh" guard --quiet >/dev/null 2>&1
 fi
 
-trash_purge
-
 # ---------- 计数（原子写入） ----------
 if [ -f "$TIMES_file" ]; then
     . "$TIMES_file"
@@ -2903,9 +2831,7 @@ if [ "$PrintX_Summary" = "true" ]; then
         echo "空壳目录：$HOLLOW_MSG"
         echo "调试残留清理：$DBG_MSG"
         echo "残留报告：$RPT_MSG"
-        echo "移入回收站：$TRASHED 项 / ${TRASHKB}KB"
-        echo "回收站真删：$PURGED 项 / ${PURGEKB}KB"
-        echo "直接删除：${DIR} 文件夹 / ${FILE} 文件"
+        echo "直删：${DIR} 文件夹 / ${FILE} 文件"
         echo "被跳过条目：$SKIPPED"
         echo "当前可用：$((avail / 1024))MB（已用 $(df_used_pct)%）"
     } > "$SUM_file.tmp" 2>/dev/null && mv -f "$SUM_file.tmp" "$SUM_file" 2>/dev/null

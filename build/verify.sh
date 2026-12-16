@@ -60,13 +60,6 @@ else
     RC=1
 fi
 
-if [ -d "$CONF/.trash" ]; then
-    echo "回收站路径|OK|$CONF/.trash 存在，删除可回滚"
-else
-    echo "回收站路径|FAIL|$CONF/.trash 缺失，删除无法回滚"
-    RC=1
-fi
-
 if grep -qs 'printx.sh clean' "$M/cron.d/root"; then
     echo "定时任务|OK|cron.d/root 已按配置写入 clean 行"
 else
@@ -96,7 +89,7 @@ else
 fi
 
 if grep -q 'residue_report' "$M/printx.sh" 2>/dev/null && grep -q 'Android/data' "$M/printx.sh" 2>/dev/null; then
-    echo "残留报告|OK|residue_report 覆盖根目录包名与卸载遗留 data 目录，孤儿直接进回收站"
+    echo "残留报告|OK|residue_report 覆盖根目录包名与卸载遗留 data 目录，孤儿命中后直删"
 else
     echo "残留报告|FAIL|残留报告函数或卸载遗留判据缺失"
     RC=1
@@ -113,9 +106,60 @@ if grep -q 'dbg_residue_scan' "$M/printx.sh" 2>/dev/null \
    && grep -q 'is_screencap_png' "$M/printx.sh" 2>/dev/null \
    && grep -q 'is_uidump_xml' "$M/printx.sh" 2>/dev/null \
    && grep -q 'is_nss_db' "$M/printx.sh" 2>/dev/null; then
-    echo "调试残留规则|OK|截屏 PNG 按整屏尺寸判定、界面 dump XML 按 hierarchy 头判定、NSS 证书库按表名判定，均进回收站"
+    echo "调试残留规则|OK|截屏 PNG 按整屏尺寸判定、界面 dump XML 按 hierarchy 头判定、NSS 证书库按表名判定，命中后直删"
 else
     echo "调试残留规则|FAIL|根目录调试残留扫描函数或其内容判据缺失"
+    RC=1
+fi
+
+if grep -q 'app_webview' "$M/printx.sh" 2>/dev/null && grep -q 'CacheStorage' "$M/printx.sh" 2>/dev/null; then
+    echo "WebView 缓存|OK|只清 app_webview 下 Cache 类目录，Cookies/Local Storage 不动"
+else
+    echo "WebView 缓存|FAIL|WebView 缓存目录判据缺失"
+    RC=1
+fi
+
+if grep -q '^is_compile_cache()' "$M/printx.sh" 2>/dev/null \
+   && grep -q 'is_compile_cache "$1"' "$M/printx.sh" 2>/dev/null \
+   && grep -q 'Code Cache' "$M/printx.sh" 2>/dev/null \
+   && grep -q 'GPUCache' "$M/printx.sh" 2>/dev/null; then
+    echo "编译缓存|OK|Code Cache/GPUCache 等编译产物在硬禁止闸门统一保留，不进任何清理段"
+else
+    echo "编译缓存|FAIL|编译缓存保留判定函数或硬禁止接入缺失"
+    RC=1
+fi
+
+if grep -q 'PrintX_AppDataCacheMinMB' "$M/printx.sh" 2>/dev/null \
+   && grep -q 'Android/data' "$M/printx.sh" 2>/dev/null \
+   && grep -q '/data/data' "$M/printx.sh" 2>/dev/null; then
+    echo "通用缓存|OK|外部 Android/data 与内部 data/data 下大包 cache 按体积门槛直删，files/databases/shared_prefs 不碰"
+else
+    echo "通用缓存|FAIL|通用缓存体积门槛或内/外扫描根缺失"
+    RC=1
+fi
+
+if grep -q '^delete_path()' "$M/printx.sh" 2>/dev/null \
+   && [ "$(grep -c 'delete_path' "$M/printx.sh" 2>/dev/null)" -ge 3 ]; then
+    echo "命中直删|OK|缓存与残留命中后当场直删，不入回收站、不占回滚配额"
+else
+    echo "命中直删|FAIL|直删函数或其调用点缺失"
+    RC=1
+fi
+
+if grep -q 'PrintX_MediaCachePaths' "$M/printx.sh" 2>/dev/null \
+   && grep -q 'Telegram Video' "$M/printx.sh" 2>/dev/null \
+   && grep -q 'Telegram Documents' "$M/printx.sh" 2>/dev/null; then
+    echo "应用内媒体缓存|OK|名单根路径下六类 Telegram 媒体缓存定时直删，用户接收目录不在清单内"
+else
+    echo "应用内媒体缓存|FAIL|应用内媒体缓存名单或媒体子目录判据缺失"
+    RC=1
+fi
+
+if grep -q 'PrintX_RecycleClean' "$M/printx.sh" 2>/dev/null \
+   && grep -q '\.recycle\.bin' "$M/printx.sh" 2>/dev/null; then
+    echo "系统回收站|OK|.recycle.bin/.Trash/.Trashes 条目定时清空，只清条目不删目录"
+else
+    echo "系统回收站|FAIL|系统回收站清理判据缺失"
     RC=1
 fi
 

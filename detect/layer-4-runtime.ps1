@@ -25,8 +25,8 @@ CROND=$(ps -A -o pid,args 2>/dev/null | grep '[c]rond -c' | wc -l)
 echo "@@CROND@@$CROND"
 WATCH=$(ps -A -o pid,args 2>/dev/null | grep '[p]rintx.sh watch' | wc -l)
 echo "@@WATCH@@$WATCH"
-VOLK=$(ps -A -o pid,args 2>/dev/null | grep '[p]rintx.sh volkey' | wc -l)
-echo "@@VOLKEY@@$VOLK"
+PG=$(ps -A -o pid,args 2>/dev/null | awk '$4=="pg" && $3 ~ /printx\.sh$/ {n++} END{print n+0}')
+echo "@@PG@@$PG"
 echo "@@CRONDLINE@@$(ps -A -o pid,args 2>/dev/null | grep '[c]rond -c' | head -2 | tr '\n' '~')"
 
 IDM=$(ls /data/resource-cache 2>/dev/null | wc -l)
@@ -37,13 +37,11 @@ if [ -f "$CONF/配置文件.conf" ]; then
   echo "@@CONF@@1"
   echo "@@CONFKEYS@@$(grep -c '^PrintX_' "$CONF/配置文件.conf")"
   echo "@@DRY@@$(grep '^PrintX_DryRun=' "$CONF/配置文件.conf" | cut -d= -f2)"
-  echo "@@TRASHDAY@@$(grep '^PrintX_TrashDays=' "$CONF/配置文件.conf" | cut -d= -f2)"
 else
   echo "@@CONF@@0"
 fi
 
-echo "@@TRASHN@@$(ls "$CONF/.trash" 2>/dev/null | wc -l)"
-echo "@@TRASHMB@@$(du -sm "$CONF/.trash" 2>/dev/null | awk '{print $1}')"
+echo "@@TRASHLEFT@@$([ -d "$CONF/.trash" ] && echo 1 || echo 0)"
 echo "@@LOGSZ@@$(wc -c < "$CONF/Clear.log" 2>/dev/null | tr -dc '0-9')"
 echo "@@LOG1SZ@@$(wc -c < "$CONF/Clear.log.1" 2>/dev/null | tr -dc '0-9')"
 echo "@@LOGKB@@$(grep '^PrintX_LogMaxKB=' "$CONF/配置文件.conf" 2>/dev/null | cut -d= -f2)"
@@ -96,8 +94,8 @@ $watch = [int](Pick 'WATCH')
 $up = Pick 'UPTIME'
 Add-R -Layer $L -Id 'R04' -Name 'watch 看护单实例' -Ok ($watch -eq 1) -Detail "实例数=$watch 运行时长=$up"
 
-$volk = [int](Pick 'VOLKEY')
-Add-R -Layer $L -Id 'R05' -Name 'volkey 监听单实例' -Ok ($volk -le 1) -Detail "实例数=$volk（0 表示该功能未启用，属正常）"
+$pg = [int](Pick 'PG')
+Add-R -Layer $L -Id 'R05' -Name 'pg 采样单实例' -Ok ($pg -le 1) -Detail "实例数=$pg（0 表示守护未启用，属正常）"
 
 $idm = [int](Pick 'IDMAP')
 $rcExist = Pick 'RCEXIST'
@@ -116,16 +114,9 @@ $srcKeyN = @(Select-String -LiteralPath (Join-Path $Global:PX_Src 'printx.sh') -
 Add-R -Layer $L -Id 'R07' -Name "设备配置完整（$srcKeyN 键）" -Ok ($conf -eq '1' -and $keys -eq "$srcKeyN") `
     -Detail "存在=$conf 键数=$keys 源码=$srcKeyN DryRun=$dry"
 
-$tn = Pick 'TRASHN'
-$tmb = Pick 'TRASHMB'
-$statusTxt = (Pick 'STATUS') -replace '~', ' | '
-$stN = ''
-$stMB = ''
-if ($statusTxt -match '回收站：(\d+) 批') { $stN = $Matches[1] }
-if ($statusTxt -match '回收站：\d+ 批 / (\d+)MB') { $stMB = $Matches[1] }
-$matchTrash = ($tn -eq $stN) -and ($tmb -eq $stMB)
-Add-R -Layer $L -Id 'R08' -Name '回收站统计与 status 上报一致' -Ok $matchTrash `
-    -Detail "实测 条目=$tn 体积=${tmb}MB；status 条目=$stN 体积=${stMB}MB"
+$trashLeft = Pick 'TRASHLEFT'
+Add-R -Layer $L -Id 'R08' -Name '回收站已下线、无遗留 .trash 目录' -Ok ($trashLeft -eq '0') `
+    -Detail "旧 .trash 目录存在=$trashLeft（1=残留待清，0=已下线）"
 
 $lsz = 0
 if ((Pick 'LOGSZ') -match '^\d+$') { $lsz = [int](Pick 'LOGSZ') }
@@ -140,6 +131,7 @@ Add-R -Layer $L -Id 'R09' -Name '日志未超上限' -Ok ($lsz -le $limit) `
 # 判据：status 能跑出内容，且标题与 module.prop 的 name 一致。
 # 这里不写死名字——名字只该在 module.prop 里有一份，改名不必改检测器。
 $modName = Pick 'MODNAME'
+$statusTxt = Pick 'STATUS'
 $nameOk = ($modName -ne '') -and ($statusTxt -match [regex]::Escape($modName))
 Add-R -Layer $L -Id 'R10' -Name 'status 入口可执行' -Ok $nameOk `
     -Detail "module.prop name=$modName | $statusTxt"

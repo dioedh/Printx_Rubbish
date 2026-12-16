@@ -34,12 +34,24 @@ $Global:Serial  = if ($Device) { $Device } else { $env:ANDROID_SERIAL }
 $Global:PxConfDir = '/data/media/0/Android/PrintX/清理垃圾'
 
 if (-not $Zip) {
+    # 候选目录优先级：本模块 dist\ 产物目录 > 模块根 > 父目录（共享工作区，仅兜底）。
+    # 父目录是多模块共享空间，会混进本模块历史散包与别的模块产物，绝不能和 dist 平级参与排序。
+    $distDir = Join-Path $proj 'dist'
+    $searchDirs = @()
+    if (Test-Path -LiteralPath $distDir) { $searchDirs += $distDir }
+    $searchDirs += $proj
+    $searchDirs += (Split-Path $proj -Parent)
     $cand = @()
-    foreach ($dir in @($proj, (Split-Path $proj -Parent))) {
-        $cand += Get-ChildItem -LiteralPath $dir -Filter 'Printx_Rubbish-v*.zip' -File -ErrorAction SilentlyContinue
+    foreach ($dir in $searchDirs) {
+        if (-not $dir) { continue }
+        $cand += @(Get-ChildItem -LiteralPath $dir -Filter 'Printx_Rubbish-v*.zip' -File -ErrorAction SilentlyContinue)
     }
+    # 按版本号语义降序，避免旧散包被触碰后 LastWriteTime 反超新包；版本解析失败再退回时间戳。
+    $cand = @($cand | Sort-Object `
+        @{ Expression = { if ($_.Name -match 'v(\d+)\.(\d+)\.(\d+)') { [version]($Matches[1] + '.' + $Matches[2] + '.' + $Matches[3]) } else { [version]'0.0.0' } } }, `
+        @{ Expression = { $_.LastWriteTime } } -Descending -Unique)
     if ($cand.Count) {
-        $Zip = ($cand | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+        $Zip = $cand[0].FullName
     }
 }
 $Global:PX_Zip = $Zip
@@ -79,6 +91,7 @@ Write-Host ("  包:   {0}" -f $(if ($Global:PX_Zip) { $Global:PX_Zip } else { '�
 Write-Host ("  版本: {0} | 设备: {1}" -f $Global:PxLocalVer, $(if ($Global:HasDevice) { '已连接' } else { '未连接（跳过设备层）' })) -ForegroundColor DarkGray
 
 # ---------- 选层 ----------
+$Layer = @($Layer | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $map = [ordered]@{
     base      = 'layer-1-base.ps1'
     static    = 'layer-2-static.ps1'

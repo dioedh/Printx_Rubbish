@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 打包前静态检查
-# suite: 22
+# suite: 28
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -27,6 +27,26 @@ function Add-Result([string]$level, [string]$msg) {
         'WARN' { $script:warn++; $out.Add("[WARN] $msg") }
         default { $out.Add("[ OK ] $msg") }
     }
+}
+
+# 骨架根求解：只在这一处实现，第 20 段（规范铁律取真源）与第 21 段（套件比对）共用。
+# 顺序：同仓向上（$Start 起 5 层内同时有 大纲.md 与 模块基线\tools\check.ps1）→ $env:MODULE_SKELETON → 固定 clone 候选。
+# 找不到返回 $null，由调用方各自报"做不了"，不许静默跳过。
+function Resolve-SkelRoot([string]$Start) {
+    $d = Get-Item -LiteralPath $Start
+    for ($i = 0; $i -lt 5 -and $null -ne $d; $i++) {
+        if ((Test-Path -LiteralPath (Join-Path $d.FullName '大纲.md')) -and
+            (Test-Path -LiteralPath (Join-Path $d.FullName '模块基线\tools\check.ps1'))) { return $d.FullName }
+        $d = $d.Parent
+    }
+    $cands = @()
+    if ($env:MODULE_SKELETON) { $cands += $env:MODULE_SKELETON }
+    $cands += 'D:\工作流目录\模块开发基线'
+    $cands += (Join-Path $HOME 'root-module-baseline')
+    foreach ($sc in $cands) {
+        if ($sc -and (Test-Path -LiteralPath (Join-Path $sc '模块基线\tools\check.ps1'))) { return (Resolve-Path -LiteralPath $sc).Path }
+    }
+    return $null
 }
 
 # 页面基线体检：给一份 HTML 跑一遍手机基线判据。
@@ -259,16 +279,17 @@ $scan = Get-ChildItem -LiteralPath $Root -Recurse -File |
     Where-Object { $_.Extension -in @('.sh', '.prop') -or $_.Name -in @('update-binary','updater-script') } |
     Where-Object { $_.FullName -notlike '*\dist\*' -and $_.FullName -notlike '*\tools\*' }
 
+$encIssues = 0
 foreach ($f in $scan) {
     $b = [IO.File]::ReadAllBytes($f.FullName)
     $crlf = 0
     for ($i = 1; $i -lt $b.Length; $i++) { if ($b[$i] -eq 10 -and $b[$i-1] -eq 13) { $crlf++ } }
     $bom = ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
     $rel = $f.FullName.Substring($Root.Length + 1)
-    if ($crlf -gt 0) { Add-Result 'FAIL' "CRLF 换行会导致 shell 执行失败: $rel ($crlf 处)" }
-    if ($bom) { Add-Result 'FAIL' "文件带 UTF-8 BOM，shell 会报错: $rel" }
+    if ($crlf -gt 0) { $encIssues++; Add-Result 'FAIL' "CRLF 换行会导致 shell 执行失败: $rel ($crlf 处)" }
+    if ($bom) { $encIssues++; Add-Result 'FAIL' "文件带 UTF-8 BOM，shell 会报错: $rel" }
 }
-if ($script:fail -eq 0) { Add-Result 'OK' '换行符与 BOM 检查通过（全部 LF、无 BOM）' }
+if ($encIssues -eq 0) { Add-Result 'OK' '换行符与 BOM 检查通过（全部 LF、无 BOM）' }
 
 # 8) 测试/调试/热更脚本不该进包
 #    模块包会被 Magisk 整体落到设备上，包内每个 .sh 都是"会在手机上执行"的代码。
@@ -656,16 +677,26 @@ if (Test-Path -LiteralPath $localCheck) {
 # 20) 规范铁律对账（改规范必须带判据）
 #     发布规范.md 的「铁律」节是一张表：编号 | 铁律 | 谁保证 | 判据。
 #     光写条款不写判据，条款等于没写——这一段就是防这个：
-#     ① 表必须存在，且不少于 20 条；
+#     ① 表必须存在，条数与标题声明一致、编号从 R01 连续、行内不许有制表符；
 #     ② 标「机器」的行，判据列必须真的指向 check.ps1 / release-check.ps1 / verify.ps1 之一；
 #     ③ 「谁保证」只许三种写法，别自创第四种。
 #     规范文件不在仓库里（模块被单独拷出去）时跳过，不算失败。
 $specPath = $null
-$d = Get-Item -LiteralPath $Root
-for ($i = 0; $i -lt 4 -and $null -ne $d; $i++) {
-    $cand = Join-Path $d.FullName '发布规范.md'
-    if (Test-Path -LiteralPath $cand) { $specPath = $cand; break }
-    $d = $d.Parent
+$specFromSkel = $false
+# 真源优先：规范是骨架的东西，模块仓库里那份是没有更新机制的副本（§7 副本必然腐坏）。
+# 副本落后时对账面会静默缩小：实测模块停 R31、骨架已 R34，R32~R34 等于"写着却拦不住"。
+$skelRoot20 = Resolve-SkelRoot -Start $Root
+if ($skelRoot20) {
+    $candSkel = Join-Path $skelRoot20 '发布规范.md'
+    if (Test-Path -LiteralPath $candSkel) { $specPath = $candSkel; $specFromSkel = $true }
+}
+if ($null -eq $specPath) {
+    $d = Get-Item -LiteralPath $Root
+    for ($i = 0; $i -lt 4 -and $null -ne $d; $i++) {
+        $cand = Join-Path $d.FullName '发布规范.md'
+        if (Test-Path -LiteralPath $cand) { $specPath = $cand; break }
+        $d = $d.Parent
+    }
 }
 if ($null -eq $specPath) {
     Add-Result 'OK' '未找到发布规范.md（模块单独拷出去时正常），跳过铁律对账'
@@ -681,11 +712,16 @@ if ($null -eq $specPath) {
         $cntHuman = 0
         $bad = New-Object System.Collections.Generic.List[string]
         $noGate = New-Object System.Collections.Generic.List[string]
+        $ids = New-Object System.Collections.Generic.List[string]
+        $dirtyRow = New-Object System.Collections.Generic.List[string]
         foreach ($line in ($blk.Groups[1].Value -split "`n")) {
             if ($line -notmatch '^\s*\|\s*(R\d{2})\s*\|') { continue }
             $total++
             $cells = @($line.Trim().Trim('|') -split '\|' | ForEach-Object { $_.Trim() })
             if ($cells.Count -lt 4) { $bad.Add($cells[0]); continue }
+            $ids.Add($cells[0])
+            if ($line.IndexOf([char]9) -ge 0) { $dirtyRow.Add($cells[0] + '(含制表符)') }
+            if (([regex]::Matches($line, [regex]::Escape('`')).Count % 2) -ne 0) { $dirtyRow.Add($cells[0] + '(反引号不成对)') }
             $who = $cells[2]
             switch ($who) {
                 '机器'     { $cntMachine++ }
@@ -695,11 +731,25 @@ if ($null -eq $specPath) {
             }
             if ($who -eq '机器' -and $cells[3] -notmatch '(check|release-check|verify)\.ps1') { $noGate.Add($cells[0]) }
         }
-        if ($total -lt 20) { Add-Result 'FAIL' ("发布规范.md 铁律只有 {0} 条，少于 20 条" -f $total) }
+        $declared = 0
+        $hm = [regex]::Match($spText, '##\s*铁律（(\d+)\s*条')
+        if ($hm.Success) { $declared = [int]$hm.Groups[1].Value }
+        if ($declared -eq 0) {
+            Add-Result 'FAIL' '发布规范.md 铁律标题没有声明条数（应为「## 铁律（N 条…）」）'
+        } elseif ($total -ne $declared) {
+            Add-Result 'FAIL' ("铁律标题声明 {0} 条，表里实际 {1} 条" -f $declared, $total)
+        }
+        $expectIds = @(1..$total | ForEach-Object { 'R{0:D2}' -f $_ })
+        if (($ids -join ',') -ne ($expectIds -join ',')) {
+            Add-Result 'FAIL' ('铁律编号不连续或有多余行：表里 ' + $total + ' 行，编号 ' + (($ids | Select-Object -First 3) -join '/') + ' … ' + (($ids | Select-Object -Last 2) -join '/'))
+        }
+        if ($dirtyRow.Count -gt 0) {
+            Add-Result 'FAIL' ('铁律行有制表符或反引号不成对（表格会把命令吃成 <TAB>ools 这种）：' + (($dirtyRow | Sort-Object -Unique) -join '、'))
+        }
         if ($bad.Count -gt 0) { Add-Result 'FAIL' ('铁律「谁保证」写错，只许 机器 / 机器+人 / 只能人守: ' + (($bad | Sort-Object -Unique) -join '、')) }
         if ($noGate.Count -gt 0) { Add-Result 'FAIL' ('标「机器」的铁律没指向具体判据脚本: ' + (($noGate | Sort-Object -Unique) -join '、')) }
-        if ($total -ge 20 -and $bad.Count -eq 0 -and $noGate.Count -eq 0) {
-            Add-Result 'OK' ("规范铁律 {0} 条对账通过（机器 {1} / 机器+人 {2} / 只能人守 {3}）" -f $total, $cntMachine, $cntBoth, $cntHuman)
+        if ($declared -gt 0 -and $total -eq $declared -and $bad.Count -eq 0 -and $noGate.Count -eq 0 -and $dirtyRow.Count -eq 0 -and (($ids -join ',') -eq ($expectIds -join ','))) {
+            Add-Result 'OK' ("规范铁律 {0} 条对账通过（机器 {1} / 机器+人 {2} / 只能人守 {3}）{4}" -f $total, $cntMachine, $cntBoth, $cntHuman, $(if ($specFromSkel) { '｜取骨架真源' } else { '｜取模块自带副本（可能落后）' }))
         }
     }
 }
@@ -719,17 +769,25 @@ if ($null -eq $specPath) {
 #     ⑧ 升满 5 个版本没上传仓库就提醒（基线在模块目录 .upload-baseline）。
 #     索引不在（模块被单独拷出去）时整段跳过，不算失败。
 $idxPath = $null
+$repoRoot = $null
 $d3 = Get-Item -LiteralPath $Root
-for ($i = 0; $i -lt 4 -and $null -ne $d3; $i++) {
+for ($i = 0; $i -lt 5 -and $null -ne $d3; $i++) {
     $cand = Join-Path $d3.FullName '大纲.md'
-    if (Test-Path -LiteralPath $cand) { $idxPath = $cand; break }
+    if ((Test-Path -LiteralPath $cand) -and (Test-Path -LiteralPath (Join-Path $d3.FullName '模块基线\tools\check.ps1'))) {
+        $idxPath = $cand
+        $repoRoot = $d3.FullName
+        break
+    }
     $d3 = $d3.Parent
 }
+# 骨架根与索引解耦：索引可以没有（模块单独拷出去就没有），骨架 clone 用来做套件比对与骨架自身判定。
+# 求解只在 Resolve-SkelRoot 一处（第 20 段与本段共用）：同仓向上 → $env:MODULE_SKELETON → 固定 clone 候选。
+if ($null -eq $repoRoot) { $repoRoot = Resolve-SkelRoot -Start $Root }
+# 注意：回退到的骨架 clone 只用于套件比对与骨架自身判定，不许顶替本模块的索引——索引只认从 $Root 向上搜到的那个。
 if ($null -eq $idxPath) {
     Add-Result 'OK' '未找到 大纲.md（模块单独拷出去时正常），跳过单一真源对账'
 } else {
     $idxText = [IO.File]::ReadAllText($idxPath, [Text.Encoding]::UTF8)
-    $repoRoot = Split-Path -Parent $idxPath
 
     # ① 索引复述了套件号：数字是副本，必然与脚本首行脱节
     $dupSuite = [regex]::Matches($idxText, '#\s*suite\s*:?\s*\d+')
@@ -829,10 +887,12 @@ if ($null -eq $idxPath) {
         $ln2 = 0
         foreach ($l in (Get-Content -LiteralPath $sf.FullName -Encoding UTF8)) {
             $ln2++
-            if ($l -match 'Start-Sleep\s+-Seconds\s+(\d+)' -and [int]$Matches[1] -ge 2) {
+            if ($l -match 'Start-Sleep(?:\s+-Seconds|\s+-s)?\s+(\d+)' -and [int]$Matches[1] -ge 2) {
                 $sleepHit.Add(($sf.Name + ':' + $ln2))
             } elseif ($l -match 'Start-Sleep\s+-MilliSeconds\s+(\d+)' -and [int]$Matches[1] -ge 2000) {
                 $sleepHit.Add(($sf.Name + ':' + $ln2))
+            } elseif ($l -match 'Start-Sleep\s+-(Seconds|MilliSeconds)\s+\$') {
+                Add-Result 'WARN' ($sf.Name + ':' + $ln2 + ' 的 Start-Sleep 时长是变量，静态判不了，改用固定小值或直接触发一次')
             }
         }
     }
@@ -842,58 +902,71 @@ if ($null -eq $idxPath) {
         Add-Result 'OK' '检测段没有 2 秒以上的空等'
     }
 
-    # ⑦ 模块的检测套件落后于骨架：落后就意味着新判据没进这个模块，等于那段规范对它不存在
-    $skCheck = Join-Path $repoRoot '模块基线\tools\check.ps1'
-    $myCheck = Join-Path $Root 'tools\check.ps1'
-    if ((Test-Path -LiteralPath $skCheck) -and (Test-Path -LiteralPath $myCheck) -and
-        ((Resolve-Path -LiteralPath $myCheck).Path -ne (Resolve-Path -LiteralPath $skCheck).Path)) {
-        $skN = 0
-        $myN = 0
-        $m1 = Select-String -LiteralPath $skCheck -Pattern '^# suite:\s*(\d+)' | Select-Object -First 1
-        if ($m1) { $skN = [int]$m1.Matches[0].Groups[1].Value }
-        $m2 = Select-String -LiteralPath $myCheck -Pattern '^# suite:\s*(\d+)' | Select-Object -First 1
-        if ($m2) { $myN = [int]$m2.Matches[0].Groups[1].Value }
-        if ($myN -lt $skN) {
-            Add-Result 'WARN' ("检测套件落后于骨架（模块 $myN / 骨架 $skN）：新判据没进这个模块，用 tools\sync-to-module.ps1 同步")
-        } elseif ($myN -gt $skN) {
-            Add-Result 'WARN' ("检测套件比骨架还新（模块 $myN / 骨架 $skN）：该把改动回抬骨架了")
-        } else {
-            Add-Result 'OK' "检测套件与骨架同步（$myN）"
-        }
-    }
+}
 
-    # ⑧ 升了 5 个版本还没上传仓库：提醒不能靠人记，得有个数
-    #    基线写在模块目录的 .upload-baseline（上次上传时的 versionCode），由 tools\mark-uploaded.ps1 写入。
-    $mp = Join-Path $Root 'module.prop'
-    $isSkel = ($Root.TrimEnd('\') -eq (Join-Path $repoRoot '模块基线').TrimEnd('\'))
-    if ($isSkel) {
-        Add-Result 'OK' '骨架自身不做上传提醒（它随仓库一起传，版本不递增）'
-    } elseif (Test-Path -LiteralPath $mp) {
-        $curCode = 0
-        $mc = Select-String -LiteralPath $mp -Pattern '^\s*versionCode\s*=\s*(\d+)' | Select-Object -First 1
-        if ($mc) { $curCode = [int]$mc.Matches[0].Groups[1].Value }
-        $blf = Join-Path $Root '.upload-baseline'
-        if ($curCode -le 0) {
-            Add-Result 'OK' '没有 versionCode，跳过上传提醒'
-        } elseif (-not (Test-Path -LiteralPath $blf)) {
-            Add-Result 'WARN' ("没有上传基线（当前 versionCode $curCode）：跑一次 tools\mark-uploaded.ps1 记下起点，之后每升 5 个版本会提醒上传")
+# ⑦ 模块的检测套件落后于骨架：落后就意味着新判据没进这个模块，等于那段规范对它不存在
+$myCheck = Join-Path $Root 'tools\check.ps1'
+$skCheck = $null
+if ($repoRoot) { $skCheck = Join-Path $repoRoot '模块基线\tools\check.ps1' }
+if (-not ($skCheck -and (Test-Path -LiteralPath $skCheck))) {
+    if (Test-Path -LiteralPath $myCheck) {
+        Add-Result 'WARN' '找不到骨架 clone，套件比对做不了（设 $env:MODULE_SKELETON 指向骨架目录）：本模块有可能漏了新判据'
+    }
+} elseif ((Test-Path -LiteralPath $myCheck) -and
+    ((Resolve-Path -LiteralPath $myCheck).Path -ne (Resolve-Path -LiteralPath $skCheck).Path)) {
+    $skN = 0
+    $myN = 0
+    $m1 = Select-String -LiteralPath $skCheck -Pattern '^# suite:\s*(\d+)' | Select-Object -First 1
+    if ($m1) { $skN = [int]$m1.Matches[0].Groups[1].Value }
+    $m2 = Select-String -LiteralPath $myCheck -Pattern '^# suite:\s*(\d+)' | Select-Object -First 1
+    if ($m2) { $myN = [int]$m2.Matches[0].Groups[1].Value }
+    if ($myN -lt $skN) {
+        Add-Result 'WARN' ("检测套件落后于骨架（模块 $myN / 骨架 $skN）：新判据没进这个模块，用 tools\sync-to-module.ps1 同步")
+    } elseif ($myN -gt $skN) {
+        Add-Result 'WARN' ("检测套件比骨架还新（模块 $myN / 骨架 $skN）：该把改动回抬骨架了")
+    } else {
+        $sameHash = (Get-FileHash -LiteralPath $skCheck -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $myCheck -Algorithm SHA256).Hash
+        if ($sameHash) {
+            Add-Result 'OK' "检测套件与骨架同步（$myN，内容一致）"
         } else {
-            $base = 0
-            $bt = (Get-Content -LiteralPath $blf -Raw).Trim()
-            if ($bt -match '^\d+$') { $base = [int]$bt }
-            $gap = $curCode - $base
-            if ($base -le 0) {
-                Add-Result 'WARN' '上传基线文件内容不是数字，重跑 tools\mark-uploaded.ps1'
-            } elseif ($gap -ge 5) {
-                Add-Result 'WARN' ("已升 $gap 个版本未上传仓库（基线 $base → 当前 $curCode）：该把模块推上去了；推完跑 tools\mark-uploaded.ps1 记新基线")
-            } elseif ($gap -lt 0) {
-                Add-Result 'WARN' ("当前 versionCode $curCode 低于上传基线 $base：版本回退了，确认基线是否该重记")
-            } else {
-                Add-Result 'OK' ("距上次上传升了 $gap 个版本（基线 $base → 当前 $curCode，满 5 个提醒）")
-            }
+            Add-Result 'WARN' "套件号相同（$myN），但 check.ps1 内容与骨架不同：模块那份被改过，新判据没进来；用 tools\sync-to-module.ps1 覆盖，私有判据放 check.local.ps1"
         }
     }
 }
+
+# ⑧ 升了 5 个版本还没上传仓库：提醒不能靠人记，得有个数
+#    基线写在模块目录的 .upload-baseline（上次上传时的 versionCode），由 tools\mark-uploaded.ps1 写入。
+$mp = Join-Path $Root 'module.prop'
+$isSkel = $false
+if ($repoRoot) { $isSkel = ($Root.TrimEnd('\') -eq (Join-Path $repoRoot '模块基线').TrimEnd('\')) }
+if ($isSkel) {
+    Add-Result 'OK' '骨架自身不做上传提醒（它随仓库一起传，版本不递增）'
+} elseif (Test-Path -LiteralPath $mp) {
+    $curCode = 0
+    $mc = Select-String -LiteralPath $mp -Pattern '^\s*versionCode\s*=\s*(\d+)' | Select-Object -First 1
+    if ($mc) { $curCode = [int]$mc.Matches[0].Groups[1].Value }
+    $blf = Join-Path $Root '.upload-baseline'
+    if ($curCode -le 0) {
+        Add-Result 'OK' '没有 versionCode，跳过上传提醒'
+    } elseif (-not (Test-Path -LiteralPath $blf)) {
+        Add-Result 'WARN' ("没有上传基线（当前 versionCode $curCode）：跑一次 tools\mark-uploaded.ps1 记下起点，之后每升 5 个版本会提醒上传")
+    } else {
+        $base = 0
+        $bt = (Get-Content -LiteralPath $blf -Raw).Trim()
+        if ($bt -match '^\d+$') { $base = [int]$bt }
+        $gap = $curCode - $base
+        if ($base -le 0) {
+            Add-Result 'WARN' '上传基线文件内容不是数字，重跑 tools\mark-uploaded.ps1'
+        } elseif ($gap -ge 5) {
+            Add-Result 'WARN' ("已升 $gap 个版本未上传仓库（基线 $base → 当前 $curCode）：该把模块推上去了；推完跑 tools\mark-uploaded.ps1 记新基线")
+        } elseif ($gap -lt 0) {
+            Add-Result 'WARN' ("当前 versionCode $curCode 低于上传基线 $base：版本回退了，确认基线是否该重记")
+        } else {
+            Add-Result 'OK' ("距上次上传升了 $gap 个版本（基线 $base → 当前 $curCode，满 5 个提醒）")
+        }
+    }
+}
+
 # 22) 零引用与死代码（R26）
 #     死在仓库里的东西比死代码更贵：它不进包，永远不会报错，只会一直骗人。
 #     已出过的事：tools\diag_net.sh ~ diag_net5.sh 五个诊断脚本零引用；
@@ -908,10 +981,14 @@ $lifecycleNames = @('service.sh', 'post-fs-data.sh', 'boot-completed.sh', 'custo
 # 只许登记人直接执行的工具，业务逻辑脚本不许往这里加。
 $manualEntry = @('install.ps1', 'deploy.ps1', 'mark-uploaded.ps1', 'release-check.ps1', 'run-3x.ps1', 'selftest-check.ps1', 'sync-to-module.ps1', 'verify-upload.ps1')
 $lifecycleNames = @($lifecycleNames + $manualEntry)
-$codeFiles = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Include *.sh,*.ps1 -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notmatch '\\dist\\|\\\.git\\' })
-$textFiles = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Include *.sh,*.ps1,*.md,*.json,*.prop,*.txt -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notmatch '\\dist\\|\\\.git\\' })
+# -LiteralPath 下 -Include 不生效（通配过滤只作用于 -Path），扩展名必须在 Where-Object 里判，
+# 否则非代码文件（.md/.txt/.json/...）会被一起纳进死代码扫描，把人读文档误判成零引用。
+$codeExt = @('.sh', '.ps1')
+$textExt = @('.sh', '.ps1', '.md', '.json', '.prop', '.txt')
+$codeFiles = @(Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $codeExt -contains $_.Extension.ToLower() -and $_.FullName -notmatch '\\dist\\|\\\.git\\' })
+$textFiles = @(Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $textExt -contains $_.Extension.ToLower() -and $_.FullName -notmatch '\\dist\\|\\\.git\\' })
 $corpus = @{}
 foreach ($f in $textFiles) { $corpus[$f.FullName] = [IO.File]::ReadAllText($f.FullName) }
 $deadFiles = 0
@@ -969,6 +1046,19 @@ if (-not $shExe) {
         if (Test-Path -LiteralPath $cand) { $shExe = $cand; break }
     }
 }
+# Git for Windows 装在非默认盘时 PATH 与 Program Files 都不命中（本机就是 D:\实用软件\Git），
+# 安装器把真实路径写在注册表 InstallPath 里，这一路比猜路径可靠。
+if (-not $shExe) {
+    foreach ($regKey in @('HKLM:\SOFTWARE\GitForWindows', 'HKLM:\SOFTWARE\WOW6432Node\GitForWindows', 'HKCU:\SOFTWARE\GitForWindows')) {
+        $instPath = $null
+        try { $instPath = (Get-ItemProperty -LiteralPath $regKey -ErrorAction Stop).InstallPath } catch { $instPath = $null }
+        if ([string]::IsNullOrWhiteSpace($instPath)) { continue }
+        foreach ($cand in @((Join-Path $instPath 'bin\sh.exe'), (Join-Path $instPath 'usr\bin\sh.exe'))) {
+            if (Test-Path -LiteralPath $cand) { $shExe = $cand; break }
+        }
+        if ($shExe) { break }
+    }
+}
 if (-not $shExe) { $g2 = Get-Command sh -ErrorAction SilentlyContinue; if ($g2) { $shExe = $g2.Source } }
 if (-not $shExe) {
     Add-Result 'WARN' '本机没有 sh（未装 Git for Windows），跳过 shell 语法检查：这一项必须补上，语法错误装到手机上才暴露'
@@ -984,6 +1074,64 @@ if (-not $shExe) {
     }
     if ($badSyn -eq 0) { Add-Result 'OK' ("shell 语法通过：" + $shFiles.Count + " 个 .sh 全部 sh -n 无错") }
 }
+# 23b) bashism 黑名单（R27 补充）：sh -n 走 Git bash，拦不住 bash 专属语法；
+#      mksh / busybox ash 不支持的写法列黑名单，命中点名文件与行号。
+#      只收"换了解释器就跑不动"的项；数组下标、local、$(( )) 这类 mksh 支持的不拦。
+$bashismRules = @(
+    @{ Re = '(?<![=!<>])==(?![=])'; Desc = 'bash 相等比较 ==（POSIX sh 用 =）' },
+    @{ Re = '^\s*function\s+[a-zA-Z_]'; Desc = 'function 关键字声明（sh 用 名字() { }）' },
+    @{ Re = '<<<'; Desc = 'here-string <<<（mksh 不支持）' },
+    @{ Re = '\b(mapfile|readarray)\b'; Desc = 'mapfile/readarray（bash 数组读入）' },
+    @{ Re = '\bdeclare\s+-A'; Desc = 'declare -A 关联数组（mksh 不支持）' },
+    @{ Re = '(^|\s)source\s+\S'; Desc = 'source 关键字（sh 用 . 点命令）' },
+    @{ Re = '\becho\s+-e\b'; Desc = 'echo -e（mksh/ash 行为不一致）' },
+    @{ Re = '\s&>'; Desc = '&> 合并重定向（sh 用 >file 2>&1）' }
+)
+# 屏蔽引号程序体与字符串：awk 程序多在单引号内且常跨行（awk 的 == / function 是合法
+# 语法，不是 shell bashism），标记串里的 <<< 在双引号内也不是 here-string。按引号状态机
+# 逐字符扫描、状态跨行延续，引号内替换成等长空格后再跑黑名单；引号外的 shell 比较符/
+# 关键字原样保留，真 bashism 仍能命中。
+function Mask-Quoted([string[]]$lines) {
+    $inS = $false; $inD = $false
+    $masked = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $lines) {
+        if ($line -match '^\s*#') { $masked.Add($line); continue }
+        $sb = New-Object System.Text.StringBuilder $line.Length
+        for ($c = 0; $c -lt $line.Length; $c++) {
+            $ch = $line[$c]
+            if ($inS) {
+                if ($ch -eq "'") { $inS = $false }
+                [void]$sb.Append(' ')
+            } elseif ($inD) {
+                if ($ch -eq '\') { [void]$sb.Append(' '); if ($c + 1 -lt $line.Length) { $c++; [void]$sb.Append(' ') } }
+                elseif ($ch -eq '"') { $inD = $false; [void]$sb.Append(' ') }
+                else { [void]$sb.Append(' ') }
+            } else {
+                if ($ch -eq "'") { $inS = $true; [void]$sb.Append(' ') }
+                elseif ($ch -eq '"') { $inD = $true; [void]$sb.Append(' ') }
+                else { [void]$sb.Append($ch) }
+            }
+        }
+        $masked.Add($sb.ToString())
+    }
+    return $masked
+}
+$bashBad = 0
+foreach ($f in $shFiles) {
+    $blines = [IO.File]::ReadAllLines($f.FullName)
+    $maskLines = Mask-Quoted $blines
+    for ($bi = 0; $bi -lt $blines.Count; $bi++) {
+        if ($blines[$bi] -match '^\s*#') { continue }
+        $mask = $maskLines[$bi]
+        foreach ($rule in $bashismRules) {
+            if ($mask -match $rule.Re) {
+                $bashBad++
+                Add-Result 'FAIL' ("shell 方言不兼容: " + $f.FullName.Substring($Root.Length + 1) + ':' + ($bi + 1) + " → " + $rule.Desc)
+            }
+        }
+    }
+}
+if ($bashBad -eq 0) { Add-Result 'OK' 'shell 方言扫描通过：未发现 mksh/ash 不支持的 bashism' }
 
 # 24) 单实例与资源看护（R28）
 #     双实例是隐形的：两个进程都活着，抢同一个端口/锁文件，现象是随机不可用。
@@ -991,7 +1139,7 @@ if (-not $shExe) {
 #     ① 派生常驻进程（nohup / setsid / 后台 &）的模块必须有二选一：
 #        目录锁（mkdir 抢锁 / flock）或 argv 身份校验（读 /proc/<pid>/cmdline 比对）；二者皆无判 FAIL。
 #     ② 派生了常驻进程但没有内存看护（VmRSS / RSS）判 WARN：不会立刻坏，但会慢慢拖死设备。
-$spawnPat = 'nohup\s|setsid\s|start-stop-daemon|&\s*$'
+$spawnPat = '(?m)nohup\s|setsid\s|start-stop-daemon|&\s*$'
 $lockPat = 'mkdir\s+[^\n]*lock|flock|exec\s+9>|set\s+-C|lockd'
 $identPat = '/proc/[^\n]*cmdline|is_guard|\bargv\b'
 $rssPat = 'VmRSS|RSS|rss'
@@ -1045,7 +1193,7 @@ if (-not (Test-Path -LiteralPath $uni)) {
     Add-Result 'FAIL' '缺少 uninstall.sh：/data/adb/<id>/ 下的运行数据卸载后不会被清理，会一直留在设备上'
 } else {
     $ut = [IO.File]::ReadAllText($uni)
-    if ($ut -match 'rm\s+-rf\s+[^\n]*/data/adb/|\$DATA|MODPATH') {
+    if ($ut -match '(?m)^\s*(?!#)[^\n]*\brm\s+-rf?\s+[^\n]*(?:/data/adb/(?!modules\b)|\$(?:DATA|DATA_DIR|MOD_DATA)\b)') {
         Add-Result 'OK' 'uninstall.sh 会清理运行数据（/data/adb/ 下的模块数据目录）'
     } else {
         Add-Result 'WARN' 'uninstall.sh 里没看到清 /data/adb/ 下模块数据的语句：确认卸载后运行数据是否残留'
@@ -1067,14 +1215,35 @@ if ($null -eq $selfTest) {
     Add-Result 'WARN' '没找到 tools\selftest-check.ps1（模块单独拷出去时正常）：判据没有反向回归，改判据前必须补回来'
 } else {
     $stTxt = [IO.File]::ReadAllText($selfTest)
-    $miss = @()
-    foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '产物留存')) {
-        if ($stTxt -notmatch [regex]::Escape($k)) { $miss += $k }
+    # 模块侧允许两种形态：①自带探针；②薄包装转发骨架那份（把 -Check 指向本模块 check.ps1）。
+    # 转发形态下探针只存在于骨架里，模块文本本来就不含这些词——按模块文本判覆盖面必然误报，
+    # 所以转发形态改判骨架那份（骨架根已在第 7 段解出 $repoRoot，与 ⑦ 段同一套求解）。
+    $isForwarder = ($stTxt -match 'selftest-check\.ps1' -and $stTxt -match '\-Check\b')
+    $probeTxt = $stTxt
+    $probeWho = '模块'
+    if ($isForwarder) {
+        $probeTxt = $null
+        if ($repoRoot) {
+            $skelSelfPath = Join-Path $repoRoot 'tools\selftest-check.ps1'
+            if (Test-Path -LiteralPath $skelSelfPath) {
+                $probeTxt = [IO.File]::ReadAllText($skelSelfPath)
+                $probeWho = '骨架'
+            }
+        }
+        if ($null -eq $probeTxt) {
+            Add-Result 'WARN' 'selftest-check.ps1 是转发器，但找不到骨架那份，覆盖面做不了（设 $env:MODULE_SKELETON 指向骨架目录）：本模块的反向回归无法自证'
+        }
     }
-    if ($miss.Count -gt 0) {
-        Add-Result 'WARN' ('selftest-check.ps1 覆盖面不全，缺：' + ($miss -join '、') + '；判据改了但探针没跟上')
-    } else {
-        Add-Result 'OK' '检测套件自检脚本在位，十类探针齐全'
+    if ($null -ne $probeTxt) {
+        $miss = @()
+        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '产物留存', '编译入口', '方言', '世界可写', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体')) {
+            if ($probeTxt -notmatch [regex]::Escape($k)) { $miss += $k }
+        }
+        if ($miss.Count -gt 0) {
+            Add-Result 'WARN' ($probeWho + ' selftest-check.ps1 覆盖面不全，缺：' + ($miss -join '、') + '；判据改了但探针没跟上')
+        } else {
+            Add-Result 'OK' ($probeWho + ' selftest-check.ps1 覆盖面关键词齐全')
+        }
     }
 }
 # 27) 产物留存（R31）
@@ -1102,6 +1271,207 @@ if (Test-Path -LiteralPath $distDir2) {
     }
 }
 
+# 31) 权限与 SELinux（R33）
+#     口径对照 topjohnwu/Magisk scripts/util_functions.sh 的 set_perm()：
+#     属主属组 → chmod 权限位 → chcon 上下文（缺省 u:object_r:system_file:s0）。
+#     本静态段只拦两类本地能判的：世界可写权限位、SELinux 上下文格式写错。
+#     bin/ 下二进制有没有在 customize.sh 里 set_perm 0755，静态关联不准，留人工复核。
+$permBad = 0
+$ctxBad = 0
+foreach ($f in $shFiles) {
+    $plines = [IO.File]::ReadAllLines($f.FullName)
+    for ($pi = 0; $pi -lt $plines.Count; $pi++) {
+        if ($plines[$pi] -match '^\s*#') { continue }
+        $p = $plines[$pi]
+        # 世界可写：chmod 权限串末位（other）含写位（八进制 2）。变量权限放行，静态拿不到值。
+        if ($p -match 'chmod\s+(?:-R\s+)?([0-7]{3,4})\b') {
+            $perm = $Matches[1]
+            $otherVal = [Convert]::ToInt32($perm.Substring($perm.Length - 1), 8)
+            if (($otherVal -band 2) -ne 0) {
+                $permBad++
+                Add-Result 'FAIL' ("权限过宽（世界可写）: " + $f.FullName.Substring($Root.Length + 1) + ':' + ($pi + 1) + " → chmod $perm；other 位不许写，日志/配置按 0644/0600/0660 给")
+            }
+        }
+        # SELinux 上下文字面量必须是 u:object_r:<label>:s0。变量传参（chcon "$_ctx"）放行。
+        if ($p -match 'chcon\s' -and $p -match 'u:') {
+            $ctx = [regex]::Match($p, 'u:object_r:[a-z0-9_]+:s0')
+            if (-not $ctx.Success) {
+                $ctxBad++
+                Add-Result 'FAIL' ("SELinux 上下文格式错: " + $f.FullName.Substring($Root.Length + 1) + ':' + ($pi + 1) + " → 应为 u:object_r:<label>:s0（对照 Magisk util_functions.sh set_perm）")
+            }
+        }
+    }
+}
+if ($permBad -eq 0) { Add-Result 'OK' '权限位扫描通过：未发现世界可写（other 写位）' }
+if ($ctxBad -eq 0) { Add-Result 'OK' 'SELinux 上下文格式通过：字面量上下文均为 u:object_r:<label>:s0' }
+
+# 29) 设备命令传递（R33）
+#     adb shell 到设备要过四层：PowerShell → adb.exe 参数 → 设备 adb → sh → su。
+#     命令里只要有引号、$、反引号、重定向、heredoc，必有一层把它吃掉，
+#     表现是"打印了成功但脚本根本没跑"，不报错、不留痕，最难查。
+#     唯一允许的形态：整段 sh 转 base64，再 echo <b64> | base64 -d | su -c sh；
+#     超长命令（base64 > 24 KB）改成 push /data/local/tmp/<name>.sh 再执行。
+$devPs = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter *.ps1 -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch '\\dist\\|\\\.git\\' })
+$devBad = 0
+foreach ($f in $devPs) {
+    # 判据自身与自检脚本里必然出现 shell 字样与变量，跳过，否则自己判自己
+    if ($f.Name -in @('check.ps1','selftest-check.ps1')) { continue }
+    $lns = [IO.File]::ReadAllText($f.FullName) -split "`n"
+    for ($i = 0; $i -lt $lns.Count; $i++) {
+        $ln = $lns[$i]
+        if ($ln -match '^\s*#') { continue }
+        if ($ln -notmatch '(?i)(?:adb(?:\.exe)?|\$adb|\$Adb|\$S)\s*(?:-s\s+\S+\s+)?(?:@[A-Za-z0-9_]+\s+)?shell') { continue }
+        if ($ln -match 'which\s+base64') { continue }
+        if ($ln -match 'base64\s+-d') { continue }
+        if ($ln -match '/data/local/tmp/') { continue }
+        $where = $f.FullName.Substring($Root.Length + 1) + ':' + ($i + 1)
+        if ($ln -match "su\s+-c\s+['`"]") {
+            $devBad++
+            Add-Result 'FAIL' ('设备命令传递：' + $where + ' 用 adb shell 直接拼 su -c 字符串，引号会被某一层吃掉；改成 base64 通道（执行者约束 §19）')
+        } elseif ($ln -match '[\$`]|\|\||&&|>>?|<<') {
+            $devBad++
+            Add-Result 'FAIL' ('设备命令传递：' + $where + ' adb shell 里带变量/重定向/管道，会被本地或设备层解析；改成 base64 通道（执行者约束 §19）')
+        }
+    }
+}
+if ($devBad -eq 0) { Add-Result 'OK' '设备命令统一走 base64 通道，没有引号/变量/重定向直传' }
+# 30) 编译入口唯一（R32）
+#     每个模块各有一套 build.ps1 是正常的（各线各管各的工具链），
+#     但不许在第三处再长出手写打包：那样 AI 出包就绕开了 preflight、退出码和 SHA256，
+#     失败时只能靠猜。这里只查三件：统一入口在不在、契约参数在不在、非 build 脚本有没有造包。
+#     造包 ≠ 读包：deploy.ps1 用 OpenRead 校验已知 zip 属于读取，不算打包。
+$entryPat = 'Compress-Archive|CreateEntryFromFile|ZipArchiveMode\]::(Create|Update)|::Open\([^)]*Update'
+$repoRoot2 = $null
+$d5 = Get-Item -LiteralPath $Root
+for ($k = 0; $k -lt 4 -and $null -ne $d5; $k++) {
+    if (Test-Path -LiteralPath (Join-Path $d5.FullName '发布规范.md')) { $repoRoot2 = $d5.FullName; break }
+    $d5 = $d5.Parent
+}
+if ($null -eq $repoRoot2 -or -not (Test-Path -LiteralPath (Join-Path $repoRoot2 'tools'))) {
+    Add-Result 'OK' '没找到仓库根 tools\（模块单独拷出去时正常），跳过编译入口对账'
+} else {
+    $entry = Join-Path $repoRoot2 'tools\build.ps1'
+    if (-not (Test-Path -LiteralPath $entry)) {
+        Add-Result 'FAIL' '仓库根缺 tools\build.ps1：编译没有统一入口，AI 只能自己拼工具链、自己猜成败（执行者约束 §20 / R32）'
+    } else {
+        $et = [IO.File]::ReadAllText($entry)
+        $lack = @()
+        if ($et -notmatch '\[switch\]\$Json') { $lack += '-Json' }
+        if ($et -notmatch 'PreflightOnly') { $lack += '-PreflightOnly' }
+        if ($et -notmatch 'exit \$overallExit') { $lack += '退出码' }
+        if ($lack.Count -gt 0) {
+            Add-Result 'FAIL' ('tools\build.ps1 契约不全，缺：' + ($lack -join ' / ') + '；AI 调不动它（执行者约束 §20）')
+        } else {
+            Add-Result 'OK' 'tools\build.ps1 在位，-PreflightOnly / -Json / 退出码契约齐全'
+        }
+        $hitPack = @()
+        $cands = @(Get-ChildItem -LiteralPath $repoRoot2 -Recurse -File -Filter *.ps1 -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\\.git\\|\\dist\\|\\build\\|\\out\\' -and $_.Name -notin @('build.ps1', 'build-apk.ps1', 'check.ps1', 'selftest-check.ps1') })
+        foreach ($pf in $cands) {
+            $plns = [IO.File]::ReadAllText($pf.FullName) -split "`n"
+            for ($j = 0; $j -lt $plns.Count; $j++) {
+                if ($plns[$j] -match '^\s*#') { continue }
+                if ($plns[$j] -match 'OpenRead') { continue }
+                if ($plns[$j] -match $entryPat) {
+                    $hitPack += ($pf.FullName.Substring($repoRoot2.Length + 1) + ':' + ($j + 1))
+                }
+            }
+        }
+        if ($hitPack.Count -gt 0) {
+            Add-Result 'FAIL' ('绕过统一入口手工打包：' + (($hitPack | Select-Object -First 5) -join '、') + '；出包只许走 build.ps1 或 tools\build.ps1（执行者约束 §20 / R32）')
+        } else {
+            Add-Result 'OK' '造包只在 build.ps1 里：其它脚本没有压缩写入，只有 build 脚本能出包'
+        }
+    }
+}
+# 32) 工具获取口径（R34）
+#     工具先落本地再调用，本地缺才回源；回源的账本只有 tools\toolchain.manifest.json 一处。
+#     这里查六件：清单在不在、字段全不全、url 是不是官方域名、sha256 是不是 64 位、
+#     统一入口有没有 -FetchMissing、有没有第二套"下载 + 解压"的手；外加仓库里不许躺工具本体。
+if ($null -eq $repoRoot2 -or -not (Test-Path -LiteralPath (Join-Path $repoRoot2 'tools'))) {
+    Add-Result 'OK' '没找到仓库根 tools\（模块单独拷出去时正常），跳过工具获取对账'
+} else {
+    $mf2 = Join-Path $repoRoot2 'tools\toolchain.manifest.json'
+    if (-not (Test-Path -LiteralPath $mf2)) {
+        Add-Result 'FAIL' '仓库根缺 tools\toolchain.manifest.json：工具缺了没有回源账本，只能手工往目录里塞文件（执行者约束 §22 / R34）'
+    } else {
+        $bad2 = @()
+        $man = $null
+        try { $man = Get-Content -LiteralPath $mf2 -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { $bad2 += '清单不是合法 JSON' }
+        if ($null -ne $man) {
+            $items2 = @($man.items)
+            if ($items2.Count -eq 0) { $bad2 += 'items 为空' }
+            $hosts2 = @($man.officialHosts)
+            if ($hosts2.Count -eq 0) { $bad2 += 'officialHosts 为空' }
+            foreach ($it in $items2) {
+                $tag = '[' + $it.id + ']'
+                if (-not $it.id) { $bad2 += '有项目缺 id' }
+                if (-not $it.url) {
+                    $bad2 += ($tag + ' 缺 url')
+                } else {
+                    $u = $null
+                    try { $u = [uri]$it.url } catch { }
+                    if ($null -eq $u -or $u.Scheme -ne 'https') {
+                        $bad2 += ($tag + ' url 不是 https')
+                    } elseif ($hosts2 -notcontains $u.Host) {
+                        $bad2 += ($tag + ' 域名不在 officialHosts：' + $u.Host)
+                    }
+                }
+                if ($it.sha256 -notmatch '^[0-9a-f]{64}$') { $bad2 += ($tag + ' sha256 不是 64 位小写十六进制') }
+                if (-not $it.size -or [int64]$it.size -le 0) { $bad2 += ($tag + ' 缺 size') }
+                if (-not $it.target) { $bad2 += ($tag + ' 缺 target') }
+                if (@($it.probes).Count -eq 0) { $bad2 += ($tag + ' 缺 probes') }
+            }
+        }
+        if ($bad2.Count -gt 0) {
+            Add-Result 'FAIL' ('工具清单不合规：' + (($bad2 | Select-Object -First 5) -join '；') + '（执行者约束 §22 / R34）')
+        } else {
+            Add-Result 'OK' ('工具清单合规：' + @($man.items).Count + ' 项，地址只收官方域名，每项带 size / sha256 / target / probes')
+        }
+
+        $entry2 = Join-Path $repoRoot2 'tools\build.ps1'
+        if (Test-Path -LiteralPath $entry2) {
+            $bt2 = [IO.File]::ReadAllText($entry2)
+            $lack2 = @()
+            if ($bt2 -notmatch '\[switch\]\$FetchMissing') { $lack2 += '-FetchMissing' }
+            if ($bt2 -notmatch 'toolchain\.manifest\.json') { $lack2 += '读清单' }
+            if ($lack2.Count -gt 0) {
+                Add-Result 'FAIL' ('tools\build.ps1 缺工具补齐能力：' + ($lack2 -join ' / ') + '；本地缺工具时就只能手工装（执行者约束 §22 / R34）')
+            } else {
+                Add-Result 'OK' 'tools\build.ps1 能按清单补齐（-FetchMissing），工具缺了不用手工装'
+            }
+        }
+
+        $hitDl = @()
+        $psCands2 = @(Get-ChildItem -LiteralPath $repoRoot2 -Recurse -File -Filter *.ps1 -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\\.git\\|\\dist\\|\\build\\|\\out\\' -and $_.Name -notin @('build.ps1', 'build-apk.ps1', 'check.ps1', 'selftest-check.ps1') })
+        foreach ($pf in $psCands2) {
+            $pt = [IO.File]::ReadAllText($pf.FullName)
+            $hasDl = ($pt -match 'Invoke-WebRequest|DownloadFile|Start-BitsTransfer')
+            $hasZip = ($pt -match 'Expand-Archive|ExtractToDirectory|ZipFile\]::Extract')
+            if ($hasDl -and $hasZip) { $hitDl += $pf.FullName.Substring($repoRoot2.Length + 1) }
+        }
+        if ($hitDl.Count -gt 0) {
+            Add-Result 'FAIL' ('另起一套取工具的手：' + (($hitDl | Select-Object -First 5) -join '、') + '；下载与解压只许在 tools\build.ps1（执行者约束 §22 / R34）')
+        } else {
+            Add-Result 'OK' '取工具只有一处：其它脚本没有「下载 + 解压」组合'
+        }
+
+        $inRepo = @()
+        foreach ($n in @('android-14', 'android-34', 'android-ndk-r27c', 'jdk-17.0.21.1+2')) {
+            if (Test-Path -LiteralPath (Join-Path $repoRoot2 $n)) { $inRepo += $n }
+        }
+        $infl2 = @(Get-ChildItem -LiteralPath $repoRoot2 -Recurse -Directory -Filter '.inflate_*' -ErrorAction SilentlyContinue)
+        if ($infl2.Count -gt 0) { $inRepo += '.inflate_*' }
+        if ($inRepo.Count -gt 0) {
+            Add-Result 'FAIL' ('仓库里躺着工具本体：' + ($inRepo -join '、') + '；工具与缓存必须在仓库外，仓库只放清单（执行者约束 §22 / R34）')
+        } else {
+            Add-Result 'OK' '仓库里没有工具本体与解压残渣，只放清单'
+        }
+    }
+}
 # 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)

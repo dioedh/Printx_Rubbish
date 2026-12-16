@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 装机后运行时检测
-# suite: 22
+# suite: 25
 #
 # 用法:
 #   .\tools\verify.ps1                      # 读 module.prop 的 id，自动选唯一在线设备
@@ -90,7 +90,16 @@ if (-not $hasBase64) { throw '设备上没有 base64，无法安全传命令（t
 function Dev([string]$cmd) {
     $c = $cmd -replace "`r`n", "`n" -replace "`r", "`n"
     $b = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c))
-    $o = & $Adb -s $Device shell "echo $b | base64 -d | su -c sh" 2>&1
+    # 超长命令不能塞进 adb shell 参数：有长度上限，超了会被截断，后半段静默丢失。
+    # 这里退化成 push 脚本再执行，路径固定，执行完立刻删。
+    if ($b.Length -gt 24576) {
+        $tmp = Join-Path $env:TEMP ('devcmd-' + [guid]::NewGuid().ToString('N') + '.sh')
+        [IO.File]::WriteAllText($tmp, $c, (New-Object Text.UTF8Encoding($false)))
+        & $Adb -s $Device push $tmp '/data/local/tmp/devcmd.sh' 2>&1 | Out-Null
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        $o2 = & $Adb -s $Device shell "su -c 'sh /data/local/tmp/devcmd.sh'; rm -f /data/local/tmp/devcmd.sh" 2>&1
+        return @($o2 | ForEach-Object { "$_" })
+    }    $o = & $Adb -s $Device shell "echo $b | base64 -d | su -c sh" 2>&1
     return @($o | ForEach-Object { "$_" })
 }
 
@@ -114,8 +123,10 @@ $nowTxt = ((Dev 'date +%s') -join '').Trim()
 $now = 0
 if (-not [long]::TryParse($nowTxt, [ref]$now)) { throw "读不到设备时间：$nowTxt" }
 $upTxt = ((Dev 'cat /proc/uptime') -join ' ').Trim()
+if ([string]::IsNullOrWhiteSpace($upTxt)) { throw '读不到设备开机时长（/proc/uptime 为空），无法判断本次开机' }
 $upSec = 0.0
-[void][double]::TryParse((($upTxt -split '\s+') | Select-Object -First 1), [ref]$upSec)
+$upFirst = @($upTxt -split '\s+' | Where-Object { $_ }) | Select-Object -First 1
+[void][double]::TryParse([string]$upFirst, [ref]$upSec)
 $bootT = $now - [long]$upSec
 $uptimeH = [math]::Round($upSec / 3600.0, 1)
 
@@ -251,7 +262,7 @@ if (-not $hasMain -and -not $hasUpd) {
     foreach ($n in @('post-fs-data.sh', 'service.sh', 'boot-completed.sh')) {
         $pp = Join-Path $Root $n
         if (Test-Path -LiteralPath $pp) {
-            $tt = Get-Content -LiteralPath $pp -Raw
+            $tt = Get-Content -LiteralPath $pp -Raw -Encoding UTF8
             if ($tt -match '(pfd|svc|boot)\.start') { $traceMarked = $true }
         }
     }
@@ -323,7 +334,9 @@ if (-not $hasMain) {
   # mosdns 曾涨到 7.45 GB 把设备拖到 swap 打满、adb 反复掉线，属必须拦的一类。
   $rssRows = @()
   foreach ($ln in $psOut) {
-      $p1 = ($ln -split '\s+')[0]
+      # ps 的 PID 列是右对齐的，行首带空格：直接 -split '\s+' 会把首元素切成空串，
+      # 所有 pid 被判为非数字，整段沉默地退化成 SKIP（实测 4 个常驻进程全丢）。
+      $p1 = [regex]::Match($ln, '^\s*(\d+)').Groups[1].Value
       if ($p1 -match '^\d+$') {
           $rssTxt = ((Dev "awk '/^VmRSS/{print `$2}' /proc/$p1/status 2>/dev/null") -join '').Trim()
           if ($rssTxt -match '^\d+$') { $rssRows += [pscustomobject]@{ Pid = $p1; KB = [int]$rssTxt } }
@@ -548,7 +561,7 @@ if ($Save) {
     $distDir = Join-Path $Root 'dist'
     if (-not (Test-Path -LiteralPath $distDir)) { New-Item -ItemType Directory -Path $distDir -Force | Out-Null }
     $fp = Join-Path $distDir ('verify-{0}-{1}.json' -f $Id, (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $fp -Encoding UTF8
+    [IO.File]::WriteAllText($fp, ($obj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
     Write-Output ('[留档] ' + $fp)
 }
 

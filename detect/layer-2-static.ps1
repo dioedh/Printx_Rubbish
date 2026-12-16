@@ -1,7 +1,7 @@
 ﻿# =====================================================================
 # 层 2 — 代码静态层
 # 不需要设备也能跑（仅 S01 语法检查借设备 sh -n，走 stdin 不落地）
-# 判据全部针对 printx.sh / webroot / 安装器真实实现
+# 判据全部针对 printx.sh / 安装器真实实现
 # =====================================================================
 
 $L = '静态'
@@ -97,22 +97,11 @@ Add-R -Layer $L -Id 'S05' -Name '配置键被真正使用（非只声明）' -Ok
 # ---------- S06 子命令表完整性 ----------
 # 源码里有三处 case "$CMD" in（主分发 305、菜单组 982、组内再分发 1056），
 # 因此按「每个命令是否有 arm 分支 或 if [ "$CMD" = x ] 判定」而不是只解析第一个 case。
-$allCmds = @('clean', 'dry', 'trim', 'mem', 'report', 'check', 'trash', 'restore', 'purge',
-    'sdk', 'hollow', 'status', 'action', 'service', 'watch', 'guard')
+$allCmds = @('clean', 'dry', 'trim', 'mem', 'report', 'check',
+    'sdk', 'hollow', 'status', 'service', 'watch', 'guard')
 
-# 「操作」按钮与页面实际调用的子命令（跳过 grep/ps 的匹配字符串行）
-# 无页面模块由 action.sh 走 action 子命令，同样纳入覆盖检查
+# 模块为纯后台运行，无 webroot/action.sh 等外部入口脚本，没有入口侧调用需要校验分支。
 $webCmds = @()
-foreach ($f in 'webroot/act.sh', 'webroot/state.sh', 'webroot/lastlog.sh', 'action.sh') {
-    $t = Read-Src $f
-    if ($null -eq $t) { continue }
-    foreach ($line in ($t -replace "`r`n", "`n") -split "`n") {
-        if ($line -match '\b(grep|ps -A|pgrep)\b') { continue }
-        $m = [regex]::Match($line, 'sh\s+"?[^"\s]*printx\.sh"?\s+([a-z]+)')
-        if ($m.Success) { $webCmds += $m.Groups[1].Value }
-    }
-}
-$webCmds = @($webCmds | Sort-Object -Unique)
 
 $noArm = @()
 foreach ($c in $webCmds) {
@@ -121,7 +110,7 @@ foreach ($c in $webCmds) {
     if (-not ($armHit -or $ifHit)) { $noArm += $c }
 }
 Add-R -Layer $L -Id 'S06' -Name '子命令表覆盖全部调用入口' -Ok ($noArm.Count -eq 0) `
-    -Detail $(if ($noArm.Count) { '入口调用了无处理分支的命令: ' + ($noArm -join ', ') } else { "入口调用 $(($webCmds -join ',')) 全部有处理分支" })
+    -Detail $(if ($noArm.Count) { '入口调用了无处理分支的命令: ' + ($noArm -join ', ') } else { '无外部入口脚本；子命令均在 printx.sh 内部分派' })
 
 # ---------- S07 未知子命令必须报错而不是落进清理 ----------
 $unknownArm = $srcNorm -match '(?m)^\s*\*\)'
@@ -132,7 +121,10 @@ Add-R -Layer $L -Id 'S07' -Name '未知子命令不落进清理主流程' -Ok ($
 # ---------- S08 rm -rf 逐处归属审计 ----------
 $rmHits = [regex]::Matches($srcNorm, '(?m)^.*rm\s+-rf\s+(.+)$')
 $risky = @()
-$safePats = 'CLEAN_LOCK|SVC_LOCK|LOCK_DIR|TRASH|RUN_DIR|CONF_DIR|LOG_file|\.junk\.list|\.trash|"$p"|\$p\b'
+# 私有路径白名单按"命名空间"判，不逐个枚举变量名：枚举法必然漏掉后加的变量
+# （实测漏了 $PG_RUN，于是 pg.lock 被误报"需人工确认"）。
+# 认两种形态：$XXX_RUN / $XXX_LOCK / $XXX_DIR / $XXX_LOG(D)，以及 $PG_<大写>。
+$safePats = 'CLEAN_LOCK|SVC_LOCK|LOCK_DIR|RUN_DIR|CONF_DIR|LOG_file|\.junk\.list|"\$p"|\$p\b|\$(?:PG_[A-Z0-9_]+|[A-Z][A-Z0-9_]*(?:_RUN|_LOCK|_LOGD?|_DIR))\b'
 foreach ($h in $rmHits) {
     $lineTxt = $h.Value.Trim()
     $arg = $h.Groups[1].Value.Trim()
@@ -143,7 +135,7 @@ foreach ($h in $rmHits) {
     $risky += $lineTxt
 }
 Add-R -Layer $L -Id 'S08' -Name 'rm -rf 全部作用于私有/受保护路径' -Ok ($risky.Count -eq 0) `
-    -Detail $(if ($risky.Count) { '需人工确认: ' + ($risky -join ' ; ') } else { "$($rmHits.Count) 处 rm -rf 均作用于锁/回收站/运行时目录或已过 delete_path 守卫的变量" })
+    -Detail $(if ($risky.Count) { '需人工确认: ' + ($risky -join ' ; ') } else { "$($rmHits.Count) 处 rm -rf 均作用于锁/运行时目录或已过 delete_path 守卫的变量" })
 
 # ---------- S09 安全红线：resource-cache / adb / system ----------
 $forbiddenFn = [regex]::Match($srcNorm, '(?ms)^extra_forbidden\s*\(\)\s*\{(.*?)\n\}')
@@ -182,41 +174,19 @@ Add-R -Layer $L -Id 'S12' -Name '无 TODO/FIXME/DEBUG 残留' -Ok ($leftover.Cou
     -Detail $(if ($leftover.Count) { ($leftover | Select-Object -First 5) -join ' ; ' } else { '无调试标记' })
 
 # ---------- S13 入口契约 ----------
-# 有页面：state.sh 必须给齐 KV，act.sh 必须只有一个 @@LOG@@ 分隔符。
-# 无页面：只能靠 action.sh 走纯函数子命令，不允许出现 am start（点操作被拽进浏览器）。
+# 模块为纯后台自动运行：无 webroot/ 页面、无 action.sh 操作按钮壳，
+# 正文不允许 am start / httpd / 浏览器包名唤起，不把用户拽出管理器。
 $hasWeb = Test-Path -LiteralPath (Join-Path $Global:PX_Src 'webroot')
-if ($hasWeb) {
-    $stateTxt = Read-Src 'webroot/state.sh'
-    $actTxt   = Read-Src 'webroot/act.sh'
-    $kvNeed = 'VER', 'CODE', 'DRY', 'CROND', 'WATCH', 'IDMAP', 'REPO', 'TRASHN', 'TRASHMB', 'LAST'
-    $kvMiss = @()
-    foreach ($k in $kvNeed) { if ($stateTxt -notmatch "\b$k=") { $kvMiss += $k } }
-    $logMark = 0
-    if ($actTxt) {
-        # 只统计非注释行；act.sh 头部注释里也解释了 @@LOG@@ 的用途
-        foreach ($line in ($actTxt -replace "`r`n", "`n") -split "`n") {
-            if ($line.TrimStart().StartsWith('#')) { continue }
-            $logMark += ([regex]::Matches($line, '@@LOG@@')).Count
-        }
-    }
-    Add-R -Layer $L -Id 'S13' -Name '入口契约（KV 键 + @@LOG@@ 唯一）' `
-        -Ok ($kvMiss.Count -eq 0 -and $logMark -eq 1) `
-        -Detail "state.sh 缺键: $(if($kvMiss.Count){$kvMiss -join ','}else{'无'}) | act.sh @@LOG@@ 出现 $logMark 次"
+$hasAct = Test-Path -LiteralPath (Join-Path $Global:PX_Src 'action.sh')
+$amHit = $false
+foreach ($line in ($codeLines | ForEach-Object { $_.T })) {
+    if ($line -match '\bam\s+start\b') { $amHit = $true }
+    if ($line -match '\bhttpd\b') { $amHit = $true }
 }
-else {
-    $actTxt2 = Read-Src 'action.sh'
-    $callAction = ($actTxt2 -match 'printx\.sh"?\s+action')
-    $amHit = $false
-    if ($actTxt2) {
-        foreach ($line in ($actTxt2 -replace "`r`n", "`n") -split "`n") {
-            if ($line.TrimStart().StartsWith('#')) { continue }
-            if ($line -match '\bam\s+start\b') { $amHit = $true }
-        }
-    }
-    Add-R -Layer $L -Id 'S13' -Name '入口契约（无页面，action.sh 走纯函数）' `
-        -Ok ($callAction -and -not $amHit) `
-        -Detail "无 webroot/；action.sh 调 action=$callAction，含 am start=$amHit"
-}
+$entryOk = (-not $hasWeb) -and (-not $hasAct) -and (-not $amHit)
+Add-R -Layer $L -Id 'S13' -Name '入口契约（纯后台，无页面/按钮壳/浏览器唤起）' `
+    -Ok $entryOk `
+    -Detail "无 webroot=$(-not $hasWeb)；无 action.sh=$(-not $hasAct)；含 am start/httpd=$amHit"
 
 # ---------- S14 日志上限与轮转 ----------
 $rotDef = ([regex]::Matches($srcNorm, '(?m)^rotate_log\s*\(\)')).Count

@@ -36,7 +36,7 @@
 | 1 基线合规 | B01–B13 | module.prop 六字段、id（`-cmatch` 大小写敏感）、version/versionCode、安装器模式、Magisk 版本下限、BOM/CRLF、set_perm 覆盖、`$INFO`、官方 check.ps1 结论、verify.sh、features.md 对账、生命周期打点 |
 | 2 代码静态 | S01–S16 | `sh -n` 语法、死函数、配置键三处闭环、未定义变量、死配置键、子命令表、`rm -rf` 归属、安全红线、缓存判定、包内白名单、调试残留、入口契约、日志轮转、shebang |
 | 3 行为沙箱 | D01–D08 | status 可执行、配置键数、dry 不真删、坏配置容错、未知命令拒绝、幂等、无残锁、陈旧锁接管 |
-| 4 设备运行态 | R01–R10 | 版本一致、modules_update、crond/watch/volkey 单实例、idmap 守卫、配置完整、回收站账实相符、日志上限、status 入口 |
+| 4 设备运行态 | R01–R10 | 版本一致、modules_update、crond/watch/pg 单实例、idmap 守卫、配置完整、回收站已下线无遗留、日志上限、status 入口 |
 | 5 模块冲突 | C01–C07 | `/data/adb` 清单、其它模块占 cron.d、外部引用本模块路径、运行时目录权限、crond 来源唯一、nat 表占用 |
 | 6 装 / 卸链 | L01–L08 | 包与源一致、包内 0755 执行位、设备端权限、待合入版本同源、卸载杀进程顺序、卸载覆盖范围、包内 build-info.txt 一致性、包落 dist 且 sha256 校验 |
 | 7 死代码 | T01–T11 | 函数无调用点/重复定义/隐式递归、顶层变量无人读、配置键只写不读或读无默认值、case 不可达分支、已删功能残留字样、空函数、未知脚本入口、shell 反模式 |
